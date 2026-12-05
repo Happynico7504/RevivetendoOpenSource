@@ -11,24 +11,32 @@ import (
 func GetPersistenceInfo(err error, client *nex.Client, callID uint32, ownerID uint32, persistenceSlotID uint16) {
 	dataID := database.GetDataStorePersistenceInfo(ownerID, persistenceSlotID)
 
+	// A first-time player has no row yet. The real client's recovery path for
+	// a NotFound error here (fall back to GetMetaByOwnerID + PostMetaBinary to
+	// create one) is unreliable - some launches hang/crash waiting on it (see
+	// feedback_nintendo_client_assumes_server_placeholders). Create the row
+	// ourselves and answer as if it already existed, using the PID as the
+	// data ID (same convention PostMetaBinary already uses), so a first
+	// launch never has to take that path at all.
+	if dataID == 0 {
+		database.PostUserPlayInfo(ownerID, ownerID, persistenceSlotID)
+		dataID = ownerID
+	}
+
 	rmcResponse := nex.NewRMCResponse(datastore.ProtocolID, callID)
 
-	if dataID != 0 {
-		pPersistenceInfo := datastore.NewDataStorePersistenceInfo()
-		pPersistenceInfo.OwnerID = ownerID
-		pPersistenceInfo.PersistenceSlotID = persistenceSlotID
-		pPersistenceInfo.DataID = uint64(dataID)
+	pPersistenceInfo := datastore.NewDataStorePersistenceInfo()
+	pPersistenceInfo.OwnerID = ownerID
+	pPersistenceInfo.PersistenceSlotID = persistenceSlotID
+	pPersistenceInfo.DataID = uint64(dataID)
 
-		rmcResponseStream := nex.NewStreamOut(globals.NEXServer)
+	rmcResponseStream := nex.NewStreamOut(globals.NEXServer)
 
-		rmcResponseStream.WriteStructure(pPersistenceInfo)
+	rmcResponseStream.WriteStructure(pPersistenceInfo)
 
-		rmcResponseBody := rmcResponseStream.Bytes()
+	rmcResponseBody := rmcResponseStream.Bytes()
 
-		rmcResponse.SetSuccess(datastore.MethodGetPersistenceInfo, rmcResponseBody)
-	} else {
-		rmcResponse.SetError(nex.Errors.DataStore.NotFound)
-	}
+	rmcResponse.SetSuccess(datastore.MethodGetPersistenceInfo, rmcResponseBody)
 
 	rmcResponseBytes := rmcResponse.Bytes()
 
