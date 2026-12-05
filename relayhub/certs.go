@@ -170,6 +170,7 @@ func DefaultCertRoutes() []relaylink.CertRoute {
 		exact("olv.nicochristmann.net", "olv-nicochristmann-net"),
 		exact("portal.olv.nicochristmann.net", "olv-nicochristmann-net"),
 		exact("portal.larimar.nicochristmann.net", "larimar-nicochristmann-net"),
+		exact("whx.cdn.nintendo.net", "whx-cdn-nintendo-net"),
 		suffix(".pretendo.cc", "wildcard-pretendo-cc"),
 		suffix(".nicoch.net", "wildcard-nicoch-net"),
 		suffix(".nicochristmann.net", "wildcard-nicochristmann-net"),

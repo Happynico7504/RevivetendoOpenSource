@@ -149,7 +149,7 @@ func fr(status int, body string, hdr map[string][]string) *relaylink.ForwardResp
 func TestOnlySafeResponsesAreStored(t *testing.T) {
 	c, _, store := newTestContent(t, ContentConfig{MaxEntryKB: 1})
 	r := req("GET", olv, "/v1/communities", map[string]string{"X-Nintendo-Servicetoken": "a"})
-	_, key, gen, cacheable := c.Lookup(r)
+	_, key, gen, ttl, cacheable := c.Lookup(r)
 	if !cacheable {
 		t.Fatal("not cacheable")
 	}
@@ -163,14 +163,14 @@ func TestOnlySafeResponsesAreStored(t *testing.T) {
 		"connection close":       {Status: 200, Body: []byte("ok"), Close: true},
 		"too large":              fr(200, strings.Repeat("x", 2048), nil),
 	} {
-		if c.Save(key, gen, resp) {
+		if c.Save(key, gen, ttl, resp) {
 			t.Errorf("%s was stored", name)
 		}
 	}
 	if store.Len() != 0 {
 		t.Fatalf("%d entries stored", store.Len())
 	}
-	if !c.Save(key, gen, fr(200, "fine", map[string][]string{"Content-Type": {"application/xml"}})) {
+	if !c.Save(key, gen, ttl, fr(200, "fine", map[string][]string{"Content-Type": {"application/xml"}})) {
 		t.Fatal("a plain 200 was refused")
 	}
 	if store.Len() != 1 {
@@ -183,25 +183,25 @@ func TestHitMissAndExpiry(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	store.Now = func() time.Time { return now }
 	r := req("GET", olv, "/v1/communities", map[string]string{"X-Nintendo-Servicetoken": "a"})
-	hit, key, gen, _ := c.Lookup(r)
+	hit, key, gen, ttl, _ := c.Lookup(r)
 	if hit != nil {
 		t.Fatal("hit on an empty cache")
 	}
-	c.Save(key, gen, fr(200, "posts-for-a", map[string][]string{"Content-Type": {"application/xml"}}))
-	hit, _, _, _ = c.Lookup(r)
+	c.Save(key, gen, ttl, fr(200, "posts-for-a", map[string][]string{"Content-Type": {"application/xml"}}))
+	hit, _, _, _, _ = c.Lookup(r)
 	if hit == nil || string(hit.Body) != "posts-for-a" || hit.Headers["Content-Type"][0] != "application/xml" || hit.Status != 200 {
 		t.Fatalf("hit: %+v", hit)
 	}
 	// Another user asking for the very same URL gets nothing from this entry.
-	if other, _, _, _ := c.Lookup(req("GET", olv, "/v1/communities", map[string]string{"X-Nintendo-Servicetoken": "b"})); other != nil {
+	if other, _, _, _, _ := c.Lookup(req("GET", olv, "/v1/communities", map[string]string{"X-Nintendo-Servicetoken": "b"})); other != nil {
 		t.Fatal("user B was served user A's cached response")
 	}
 	now = now.Add(299 * time.Second)
-	if hit, _, _, _ = c.Lookup(r); hit == nil {
+	if hit, _, _, _, _ = c.Lookup(r); hit == nil {
 		t.Fatal("expired before the 5 minutes were up")
 	}
 	now = now.Add(2 * time.Second)
-	if hit, _, _, _ = c.Lookup(r); hit != nil {
+	if hit, _, _, _, _ = c.Lookup(r); hit != nil {
 		t.Fatal("still served after the 5 minute TTL")
 	}
 	s := c.Stats()
@@ -215,8 +215,8 @@ func TestAWriteFlushesEverythingAndRacingReadsAreNotKept(t *testing.T) {
 	users := []string{"a", "b", "c"}
 	for _, u := range users { // three users each have entries
 		r := req("GET", olv, "/v1/communities", map[string]string{"X-Nintendo-Servicetoken": u})
-		_, k, g, _ := c.Lookup(r)
-		c.Save(k, g, fr(200, "for-"+u, nil))
+		_, k, g, ttl, _ := c.Lookup(r)
+		c.Save(k, g, ttl, fr(200, "for-"+u, nil))
 	}
 	if store.Len() != 3 {
 		t.Fatalf("setup: %d entries", store.Len())
@@ -224,17 +224,17 @@ func TestAWriteFlushesEverythingAndRacingReadsAreNotKept(t *testing.T) {
 
 	// A read starts (its generation is noted) before the write...
 	slow := req("GET", olv, "/v1/communities/0/posts", map[string]string{"X-Nintendo-Servicetoken": "a"})
-	_, slowKey, slowGen, _ := c.Lookup(slow)
+	_, slowKey, slowGen, slowTTL, _ := c.Lookup(slow)
 	c.BeginWrite()
 	// ...a read that starts DURING the write must not be stored either...
 	during := req("GET", olv, "/v1/communities/0/posts", map[string]string{"X-Nintendo-Servicetoken": "b"})
-	_, dKey, dGen, _ := c.Lookup(during)
-	if c.Save(dKey, dGen, fr(200, "during", nil)) {
+	_, dKey, dGen, dTTL, _ := c.Lookup(during)
+	if c.Save(dKey, dGen, dTTL, fr(200, "during", nil)) {
 		t.Fatal("a response fetched while a write was in flight was stored")
 	}
 	c.EndWrite()
 	// ...and the one that started before it finishes AFTER the flush: also refused.
-	if c.Save(slowKey, slowGen, fr(200, "pre-write copy", nil)) {
+	if c.Save(slowKey, slowGen, slowTTL, fr(200, "pre-write copy", nil)) {
 		t.Fatal("a pre-write response was stored after the flush (it would serve stale data for 5 minutes)")
 	}
 	if store.Len() != 0 {
@@ -244,16 +244,16 @@ func TestAWriteFlushesEverythingAndRacingReadsAreNotKept(t *testing.T) {
 		t.Fatalf("flushes: %d", c.Stats().Flushes)
 	}
 	// After the write, normal caching resumes.
-	_, k, g, _ := c.Lookup(during)
-	if !c.Save(k, g, fr(200, "fresh", nil)) {
+	_, k, g, ttl, _ := c.Lookup(during)
+	if !c.Save(k, g, ttl, fr(200, "fresh", nil)) {
 		t.Fatal("caching did not resume after the write")
 	}
 	// Two writes overlapping: caching stays off until BOTH are done.
 	c.BeginWrite()
 	c.BeginWrite()
 	c.EndWrite()
-	_, k, g, _ = c.Lookup(during)
-	if c.Save(k, g, fr(200, "x", nil)) {
+	_, k, g, ttl, _ = c.Lookup(during)
+	if c.Save(k, g, ttl, fr(200, "x", nil)) {
 		t.Fatal("stored while one write was still in flight")
 	}
 	c.EndWrite()
@@ -264,22 +264,22 @@ func TestNeverServedWhenTheMainCannotBeHeardFrom(t *testing.T) {
 	f := &relaylink.Fetcher{Store: store, MaxStale: time.Minute} // never synced
 	c := NewContentCache(ContentConfig{Enabled: true}, f, store)
 	r := req("GET", olv, "/v1/communities", map[string]string{"X-Nintendo-Servicetoken": "a"})
-	if hit, key, _, cacheable := c.Lookup(r); hit != nil || key != "" || cacheable {
+	if hit, key, _, _, cacheable := c.Lookup(r); hit != nil || key != "" || cacheable {
 		t.Fatal("the cache was used although the invalidation stream was never heard from")
 	}
-	if c.Save("k", 0, fr(200, "x", nil)) || store.Len() != 0 {
+	if c.Save("k", 0, time.Minute, fr(200, "x", nil)) || store.Len() != 0 {
 		t.Fatal("stored without a working invalidation stream")
 	}
 	// Once synced it works; when the main goes quiet for longer than MaxStale it stops again.
 	now := time.Unix(1_800_000_000, 0)
 	f.Now = func() time.Time { return now }
 	f.ApplyBatchForTest(relaylink.InvalidationBatch{Epoch: "e", Latest: 0})
-	_, k, g, cacheable := c.Lookup(r)
-	if !cacheable || !c.Save(k, g, fr(200, "x", nil)) {
+	_, k, g, ttl, cacheable := c.Lookup(r)
+	if !cacheable || !c.Save(k, g, ttl, fr(200, "x", nil)) {
 		t.Fatal("not usable after a sync")
 	}
 	now = now.Add(2 * time.Minute)
-	if hit, _, _, _ := c.Lookup(r); hit != nil {
+	if hit, _, _, _, _ := c.Lookup(r); hit != nil {
 		t.Fatal("a stale cache (no contact with the main for 2 minutes) was still served")
 	}
 	if c.Stats().Bypassed == 0 {
@@ -292,14 +292,56 @@ func TestMemoryBudgetIsEnforced(t *testing.T) {
 	body := strings.Repeat("x", 300<<10)
 	for i := 0; i < 30; i++ {
 		r := req("GET", olv, "/v1/communities", map[string]string{"X-Nintendo-Servicetoken": string(rune('a' + i))})
-		_, k, g, _ := c.Lookup(r)
-		c.Save(k, g, fr(200, body, nil))
+		_, k, g, ttl, _ := c.Lookup(r)
+		c.Save(k, g, ttl, fr(200, body, nil))
 	}
 	if store.Bytes() > 1<<20 {
 		t.Fatalf("budget of 1 MB exceeded: %d bytes", store.Bytes())
 	}
 	if store.Len() == 0 {
 		t.Fatal("nothing kept at all")
+	}
+}
+
+const whx = "whx.cdn.nintendo.net"
+
+// TestWiiStreetUCDNIsSharedAndLongerLived: whx.cdn.nintendo.net is covered by
+// default, uses its own longer TTL instead of TTLSeconds, and - unlike OLV,
+// which splits its cache per console - every console shares one entry for the
+// same path, since the CDN serves nothing but unauthenticated static JS
+// bundles (see wiistreetu-server/build.sh).
+func TestWiiStreetUCDNIsSharedAndLongerLived(t *testing.T) {
+	c, _, store := newTestContent(t, ContentConfig{TTLSeconds: 300})
+	a := req("GET", whx, "/d-xyz/js/MargeFile01.js", map[string]string{"User-Agent": "WiiU/1.0"})
+	b := req("GET", whx, "/d-xyz/js/MargeFile01.js", map[string]string{"User-Agent": "WiiU/2.0"})
+
+	if !c.Covers(a) {
+		t.Fatal("whx.cdn.nintendo.net is not covered by the default host list")
+	}
+	if got := c.cfg.ttlFor(whx); got != 900*time.Second {
+		t.Fatalf("whx TTL = %v, want 15 minutes", got)
+	}
+	if ka, kb := c.Key(a), c.Key(b); ka != kb {
+		t.Fatalf("two consoles with different headers got different keys (%q vs %q): whx responses should be shared", ka, kb)
+	}
+
+	_, key, gen, ttl, cacheable := c.Lookup(a)
+	if !cacheable {
+		t.Fatal("not cacheable")
+	}
+	if ttl != 900*time.Second {
+		t.Fatalf("Lookup ttl = %v, want 15 minutes", ttl)
+	}
+	if !c.Save(key, gen, ttl, fr(200, "console.log('margefile')", map[string][]string{"Content-Type": {"application/javascript"}})) {
+		t.Fatal("a plain 200 was refused")
+	}
+	// A second console, with different headers, hits the SAME stored entry.
+	hit, _, _, _, _ := c.Lookup(b)
+	if hit == nil || string(hit.Body) != "console.log('margefile')" {
+		t.Fatalf("second console did not share the first console's cached entry: %+v", hit)
+	}
+	if store.Len() != 1 {
+		t.Fatalf("expected one shared entry, got %d", store.Len())
 	}
 }
 

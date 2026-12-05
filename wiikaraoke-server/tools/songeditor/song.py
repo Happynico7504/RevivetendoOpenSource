@@ -34,30 +34,29 @@ class Song:
 
         mirror_real: ACCEPTED BUT IGNORED, kept only so existing callers
         (cli.py, any already-saved spec JSON) that still pass it don't
-        break - the behavior it used to gate is now unconditional. It
-        was an opt-in flag that defaulted to False everywhere (here, in
-        cli.py, in the Go spec struct), and the actual editor UI never
-        set it at all - confirmed 2026-11-14 this meant every song built
-        through the real editor (not a one-off hand-edited spec) still
-        hit the OLD, broken note_pair()-only synthesis, the exact "first
-        note shows, nothing else" bug this was meant to fix in the first
-        place. There is no remaining reason to prefer the old path over
-        this one, so it's no longer a choice.
+        break.
 
-        Reuses the TEMPLATE's own real body events (everything after the
-        8-event preamble) grouped into note-centered units (track.
-        split_into_note_units) - each unit being one note's own real
-        corridor/sweep/rest scaffolding plus its MELODY_OPCODE/
-        VOCAL_OPCODE block - instead of synthesizing fresh note_pair()
-        events, which never emit the corridor/sweep opcodes (see
-        track.py's module docstring). Cycling through whole UNITS (not
-        individual events - an earlier attempt at that confirmed
-        scrolling works but scrambled the melody, since most cycle
-        positions in a real track are non-note events) and substituting
-        the caller's own duration_ms/midi_pitch only onto each unit's
-        own note (track.mirror_note_unit) keeps the real corridor/sweep
-        placement and proportions relative to notes while actually
-        playing the caller's intended melody.
+        2026-11-14 through 2026-11-24: this path cycled through the
+        TEMPLATE's own real body events (track.split_into_note_units/
+        mirror_note_unit/mirror_rest) instead of synthesizing fresh
+        note_pair() events, to get real corridor/sweep scaffolding. That
+        fixed the on-screen corridor/note display (which note_pair()
+        alone left showing only the first note), but a real-hardware
+        freeze at a fixed, content-independent point in the track proved
+        resistant to a whole series of targeted fixes against it over
+        that period (preamble/lead-in alignment, rest-length capping,
+        and - the deepest one - restoring an opcode-pairing invariant a
+        ~100-disc census confirmed every real track keeps exactly 1:1,
+        which this cycling was silently breaking). None of those moved
+        the freeze at all, including the pairing fix, which should have
+        been the most direct possible match to a counter-desync theory -
+        strong evidence the real cause isn't in anything mirror_real's
+        own output contains, but in cycling/reusing real template
+        content at all. Reverted 2026-11-24 to note_pair()-based
+        synthesis (now self-contained: it wraps each note in its own
+        CORRIDOR_OPCODE events directly, a fix added sometime during the
+        mirror_real period that this path never got to actually exercise
+        on hardware, since mirror_real had already taken over).
 
         lyrics_lines: optional list of (text, start_ms, end_ms) - absolute
         track time, same timeline as preamble+notes (t=0 is the very
@@ -83,21 +82,23 @@ class Song:
     def _events(self, real_track_events):
         """The full preamble+body event list, NOT yet merged with lyrics
         or serialized - shared by total_ms() callers and build() alike
-        so there's exactly one place that builds the note/rest body."""
-        preamble, rest = self._extract_preamble(real_track_events)
-        events = list(preamble)
-        import itertools
-        units = track.split_into_note_units(rest)
-        cycle = itertools.cycle(units)
+        so there's exactly one place that builds the note/rest body.
+
+        2026-11-24: switched from cycling the template's own real units
+        (track.mirror_rest/mirror_note_unit) to synthesizing fresh
+        events (track.note_or_rest) - see Song.__init__'s own docstring
+        for why. real_track_events is only still used for the preamble
+        here (kept verbatim, unrelated to this change).
+
+        2026-11-25: reported on hardware as zero notes ever showing at
+        all - a 100-disc census found every real track emits
+        track.song_start_events()'s own two opcodes exactly once, right
+        after the preamble, before any note - something pure
+        note_or_rest() synthesis never does. See their own docstring."""
+        preamble, _rest = self._extract_preamble(real_track_events)
+        events = list(preamble) + track.song_start_events()
         for duration_ms, pitch in self.notes:
-            if pitch is None:
-                # mirror_rest consumes as many units from the cycle as it
-                # needs on its own (a long rest needs several) - unlike
-                # the note case below, which always needs exactly one.
-                events += track.mirror_rest(cycle, duration_ms)
-            else:
-                unit = next(cycle)
-                events += track.mirror_note_unit(unit, duration_ms, pitch)
+            events += track.note_or_rest(duration_ms, pitch)
         return preamble, events
 
     def total_ms(self, real_track_events):

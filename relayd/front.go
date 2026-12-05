@@ -204,6 +204,7 @@ func (f *Front) Handler(l Listener) http.Handler {
 		}
 		var cacheKey string
 		var cacheGen uint64
+		var cacheTTL time.Duration
 		cacheable := false
 		endWrite := func() {} // runs exactly once
 		if cc := f.Content; cc != nil && l.Backend == "olv" && cc.Covers(r) {
@@ -218,7 +219,7 @@ func (f *Front) Handler(l Listener) http.Handler {
 				defer endWrite() // safety net for any path that returns early
 			} else {
 				var hit *relaylink.ForwardResponse
-				hit, cacheKey, cacheGen, cacheable = cc.Lookup(r)
+				hit, cacheKey, cacheGen, cacheTTL, cacheable = cc.Lookup(r)
 				if hit != nil {
 					writeForwarded(w, r, hit)
 					return
@@ -254,7 +255,7 @@ func (f *Front) Handler(l Listener) http.Handler {
 			return
 		}
 		if cacheable {
-			f.Content.Save(cacheKey, cacheGen, &out)
+			f.Content.Save(cacheKey, cacheGen, cacheTTL, &out)
 		}
 		writeForwarded(w, r, &out)
 	})

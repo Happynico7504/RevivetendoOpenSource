@@ -1517,6 +1517,7 @@ func main() {
 	dsProto.GetMeta(getMeta)
 	dsProto.DeleteObject(deleteObject)
 	dsProto.CompletePostObject(completePostObject)
+	dsProto.RateObject(rateObject)
 
 	// AutoMatchmake is handled manually in the "Data" event above — WSC sends
 	// VacantParticipants per criterion which the library doesn't parse at 3.4.0.
@@ -1648,6 +1649,75 @@ func sendResponse(client *nex.Client, protocolID uint8, callID uint32, methodID 
 	pkt.SetDestination(0xAF)
 	pkt.SetType(nex.DataPacket)
 	pkt.SetPayload(rmcResponse.Bytes())
+	pkt.AddFlag(nex.FlagNeedsAck)
+	pkt.AddFlag(nex.FlagReliable)
+	nexServer.Send(pkt)
+}
+
+// --- Notifications protocol (0xE), ported from mk8-secure/nex/notifications ---
+// nex-protocols-go's vendored v1 copy here predates that package existing, so this
+// is hand-rolled the same way mk8-secure's was, rather than vendored.
+
+const notificationsProtocolID = 0xE
+const methodProcessNotificationEvent = 0x1
+const notificationCategoryParticipationEvent = 3
+const participationEventsParticipate = 1
+const notificationTypeParticipationEventParticipate = notificationCategoryParticipationEvent*1000 + participationEventsParticipate
+
+type notificationEvent struct {
+	nex.Structure
+	PIDSource uint32
+	Type      uint32
+	Param1    uint32
+	Param2    uint32
+	StrParam  string
+	Param3    uint32
+}
+
+func newNotificationEvent() *notificationEvent {
+	return &notificationEvent{}
+}
+
+func (event *notificationEvent) Bytes(stream *nex.StreamOut) []byte {
+	stream.WriteUInt32LE(event.PIDSource)
+	stream.WriteUInt32LE(event.Type)
+	stream.WriteUInt32LE(event.Param1)
+	stream.WriteUInt32LE(event.Param2)
+	stream.WriteString(event.StrParam)
+	stream.WriteUInt32LE(event.Param3)
+	return stream.Bytes()
+}
+
+// sendNotification pushes an unsolicited NotificationEvent RMC request to
+// targetPID, if they're currently connected - the server-initiated push a
+// waiting client has no reason to poll for otherwise.
+func sendNotification(targetPID uint32, event *notificationEvent) {
+	targetClient := nexServer.FindClientFromPID(targetPID)
+	if targetClient == nil {
+		return
+	}
+
+	eventStream := nex.NewStreamOut(nexServer)
+	event.Bytes(eventStream)
+
+	rmcRequest := nex.NewRMCRequest()
+	rmcRequest.SetProtocolID(notificationsProtocolID)
+	// Fire-and-forget push, not a reply to any pending call - offset well clear
+	// of the client's own sequential call IDs so it can never collide with a
+	// real call.
+	rmcRequest.SetCallID(0x7FFFFFFF)
+	rmcRequest.SetMethodID(methodProcessNotificationEvent)
+	rmcRequest.SetParameters(eventStream.Bytes())
+
+	pkt, err := nex.NewPacketV1(targetClient, nil)
+	if err != nil {
+		return
+	}
+	pkt.SetVersion(1)
+	pkt.SetSource(0xA1)
+	pkt.SetDestination(0xAF)
+	pkt.SetType(nex.DataPacket)
+	pkt.SetPayload(rmcRequest.Bytes())
 	pkt.AddFlag(nex.FlagNeedsAck)
 	pkt.AddFlag(nex.FlagReliable)
 	nexServer.Send(pkt)
@@ -2233,6 +2303,30 @@ func completePostObject(err error, client *nex.Client, callID uint32, param *dat
 	sendResponse(client, datastore.ProtocolID, callID, datastore.MethodCompletePostObject, []byte{})
 }
 
+// rateObject answers DataStore::RateObject, previously unimplemented (the
+// vendor library's default handler returns Core::NotImplemented for every
+// call). WSC calls this in bursts for Miiverse/banter posts - investigated
+// 2026-11-29 as a candidate cause for the client's internal readiness
+// counter never completing outside a live match, since an RMC error here
+// (rather than a real success response) is exactly the kind of thing that
+// could leave a per-item "loaded" count stuck. We don't track real ratings
+// (no client-side UI surfaces them here), so just acknowledge with a
+// zeroed/no-op rating rather than erroring.
+func rateObject(err error, client *nex.Client, callID uint32, target *datastore.DataStoreRatingTarget, param *datastore.DataStoreRateObjectParam, fetchRatings bool) {
+	if err != nil {
+		return
+	}
+	fmt.Printf("RateObject: PID=%d DataID=%d Slot=%d RatingValue=%d fetchRatings=%v\n",
+		client.PID(), target.DataID, target.Slot, param.RatingValue, fetchRatings)
+
+	rmcResponseStream := nex.NewStreamOut(nexServer)
+	if fetchRatings {
+		info := datastore.NewDataStoreRatingInfo()
+		rmcResponseStream.WriteStructure(info)
+	}
+	sendResponse(client, datastore.ProtocolID, callID, datastore.MethodRateObject, rmcResponseStream.Bytes())
+}
+
 func getSessionURLs(err error, client *nex.Client, callID uint32, gatheringID uint32) {
 	if err != nil {
 		fmt.Println("GetSessionURLs error:", err)
@@ -2550,9 +2644,31 @@ func handleAutoMatchmakeRaw(packet *nex.PacketV1) {
 		dbSetGatheringCriteria(gid, autoAttribs)
 		fmt.Printf("AutoMatchmake: PID=%d created gathering gid=%d gameMode=%d (sport=0x%02x) natm=%d\n", client.PID(), gid, gameMode, gameMode>>24, natm)
 	} else {
+		existingPIDs := dbGetGatheringPlayers(gid)
 		dbJoinGathering(gid, client.PID())
 		fmt.Printf("AutoMatchmake: PID=%d joined gathering gid=%d gameMode=%d (sport=0x%02x)\n", client.PID(), gid, gameMode, gameMode>>24)
 		playerJoinedAt.Store(client.PID(), joinRecord{gid: gid, when: time.Now()})
+
+		// Tell whoever is already sitting in the gathering that a partner just
+		// joined - investigated 2026-11-29 as the likely cause of WSC's online
+		// banter/Miiverse-comments list always reading "no usable posts": the
+		// client's own CMatchingState::on_automatch_event handler only flips its
+		// internal "ready" flag (which gates that list) on a Notifications::
+		// ProcessNotificationEvent push telling it a match partner arrived - we
+		// never sent one, so that flag never gets set even though matches
+		// otherwise play fine through the RMC response alone. Ported from the
+		// identical fix already proven in mk8-secure's AutoMatchmake handler.
+		event := newNotificationEvent()
+		event.PIDSource = client.PID()
+		event.Type = notificationTypeParticipationEventParticipate
+		event.Param1 = gid
+		event.Param2 = client.PID()
+		event.Param3 = uint32(len(existingPIDs) + 1)
+		for _, pid := range existingPIDs {
+			if pid != client.PID() {
+				sendNotification(pid, event)
+			}
+		}
 	}
 
 	hostPID := dbGetGatheringHost(gid)

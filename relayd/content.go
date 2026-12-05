@@ -20,19 +20,41 @@ const ContentTag = relaylink.ContentTag
 // ContentConfig controls the console-content cache (config key "content_cache").
 // It is OFF unless enabled, and only ever applies to the hosts listed.
 type ContentConfig struct {
-	Enabled        bool     `json:"enabled"`
-	TTLSeconds     int      `json:"ttl_seconds"`     // default 300
-	MaxMB          int      `json:"max_mb"`          // total memory budget, default 32
-	MaxEntryKB     int      `json:"max_entry_kb"`    // largest cacheable response, default 1024
-	Hosts          []string `json:"hosts"`           // default: the OLV (Miiverse) hostnames
-	NeverCache     []string `json:"never_cache"`     // path prefixes that must always reach the main
-	SharedPrefixes []string `json:"shared_prefixes"` // path prefixes identical for every user (static assets)
+	Enabled        bool           `json:"enabled"`
+	TTLSeconds     int            `json:"ttl_seconds"`                // default 300
+	HostTTLSeconds map[string]int `json:"host_ttl_seconds,omitempty"` // per-host override of TTLSeconds; default: DefaultHostTTLSeconds
+	MaxMB          int            `json:"max_mb"`                     // total memory budget, default 32
+	MaxEntryKB     int            `json:"max_entry_kb"`               // largest cacheable response, default 1024
+	Hosts          []string       `json:"hosts"`                      // default: the OLV (Miiverse) hostnames
+	NeverCache     []string       `json:"never_cache"`                // path prefixes that must always reach the main
+	SharedPrefixes []string       `json:"shared_prefixes"`            // path prefixes identical for every user (static assets)
+	SharedHosts    []string       `json:"shared_hosts,omitempty"`     // hosts whose entire path space is shared (default: DefaultSharedHosts)
 }
 
-// DefaultContentHosts are the OLV (Miiverse / Juxtaposition) hostnames.
+// DefaultContentHosts are the OLV (Miiverse / Juxtaposition) hostnames, plus
+// Wii Street U's CDN - whx.cdn.nintendo.net serves nothing but static,
+// unauthenticated JS bundles (see wiistreetu-server/build.sh), so its whole
+// response is identical for every console and safe to share across users via
+// SharedPrefixes/key, unlike OLV's personalized responses.
 var DefaultContentHosts = []string{
 	"olv.nicochristmann.net", "portal.olv.nicochristmann.net", "ctr.olv.nicochristmann.net", "olv3ds.nicochristmann.net",
 	"discovery.olv.nintendo.net", "api.olv.nintendo.net", "discovery.olv.pretendo.cc",
+	"whx.cdn.nintendo.net",
+}
+
+// DefaultHostTTLSeconds overrides TTLSeconds for specific hosts. whx.cdn.nintendo.net's
+// bundles only change on a deploy (see build.sh's doc comment), so they can sit far
+// longer than OLV's personalized, frequently-changing responses.
+var DefaultHostTTLSeconds = map[string]int{
+	"whx.cdn.nintendo.net": 900, // 15 minutes
+}
+
+// ttlFor returns the effective TTL for a host: its override if one is set, else TTLSeconds.
+func (c *ContentConfig) ttlFor(host string) time.Duration {
+	if s, ok := c.HostTTLSeconds[strings.ToLower(host)]; ok && s > 0 {
+		return time.Duration(s) * time.Second
+	}
+	return time.Duration(c.TTLSeconds) * time.Second
 }
 
 // DefaultNeverCache lists responses that change in real time and are watched by
@@ -41,6 +63,13 @@ var DefaultNeverCache = []string{"/users/notifications", "/v1/notifications"}
 
 // DefaultSharedPrefixes are identical for every user, so all users share one entry.
 var DefaultSharedPrefixes = []string{"/assets/", "/favicon.ico"}
+
+// DefaultSharedHosts are hosts whose ENTIRE path space is unauthenticated,
+// identical-for-everyone static content, unlike OLV's personalized responses
+// (which only share specific path prefixes, not the whole host). whx.cdn.nintendo.net
+// serves nothing else - see wiistreetu-server/build.sh - so every request to it can
+// share one cache entry instead of being split per console header set.
+var DefaultSharedHosts = []string{"whx.cdn.nintendo.net"}
 
 func (c *ContentConfig) applyDefaults() {
 	if c.TTLSeconds <= 0 {
@@ -54,6 +83,12 @@ func (c *ContentConfig) applyDefaults() {
 	}
 	if c.Hosts == nil {
 		c.Hosts = DefaultContentHosts
+	}
+	if c.HostTTLSeconds == nil {
+		c.HostTTLSeconds = DefaultHostTTLSeconds
+	}
+	if c.SharedHosts == nil {
+		c.SharedHosts = DefaultSharedHosts
 	}
 	if c.NeverCache == nil {
 		c.NeverCache = DefaultNeverCache
@@ -74,7 +109,8 @@ type ContentStats struct{ Hits, Misses, Stores, Flushes, Bypassed int64 }
 //     user's service token and a parameter pack (device, region, language,
 //     content restrictions): keying on all of them means one user can never be
 //     served another's personalised answer. Only the configured static-asset
-//     prefixes are shared between users.
+//     prefixes, and any host entirely listed in SharedHosts (unauthenticated
+//     static content, e.g. whx.cdn.nintendo.net), are shared between users.
 //   - Only 200 responses without Set-Cookie / no-store / private, of bounded
 //     size, are stored. Anything else always goes to the main.
 //   - ANY write (non-GET/HEAD/OPTIONS) through this relay flushes everything at
@@ -82,12 +118,12 @@ type ContentStats struct{ Hits, Misses, Stores, Flushes, Bypassed int64 }
 //     every other relay to flush too (the shared invalidation tag).
 //   - If the relay has not heard from the main recently, the cache is bypassed.
 type ContentCache struct {
-	cfg     ContentConfig
-	ttl     time.Duration
-	maxBody int
-	hosts   map[string]bool
-	Fetcher *relaylink.Fetcher // invalidation sync: trust, generation, flush
-	Store   *relaylink.MemoryStore
+	cfg         ContentConfig
+	maxBody     int
+	hosts       map[string]bool
+	sharedHosts map[string]bool
+	Fetcher     *relaylink.Fetcher // invalidation sync: trust, generation, flush
+	Store       *relaylink.MemoryStore
 
 	inflightWrites                          atomic.Int32
 	hits, misses, stores, flushes, bypassed atomic.Int64
@@ -96,10 +132,13 @@ type ContentCache struct {
 // NewContentCache builds the cache; store must be the one the fetcher invalidates.
 func NewContentCache(cfg ContentConfig, fetcher *relaylink.Fetcher, store *relaylink.MemoryStore) *ContentCache {
 	cfg.applyDefaults()
-	c := &ContentCache{cfg: cfg, ttl: time.Duration(cfg.TTLSeconds) * time.Second, maxBody: cfg.MaxEntryKB << 10, Fetcher: fetcher, Store: store, hosts: map[string]bool{}}
+	c := &ContentCache{cfg: cfg, maxBody: cfg.MaxEntryKB << 10, Fetcher: fetcher, Store: store, hosts: map[string]bool{}, sharedHosts: map[string]bool{}}
 	store.MaxBytes = int64(cfg.MaxMB) << 20
 	for _, h := range cfg.Hosts {
 		c.hosts[strings.ToLower(h)] = true
+	}
+	for _, h := range cfg.SharedHosts {
+		c.sharedHosts[strings.ToLower(h)] = true
 	}
 	return c
 }
@@ -131,7 +170,10 @@ func IsWrite(method string) bool {
 	return true
 }
 
-func (c *ContentCache) shared(path string) bool {
+func (c *ContentCache) shared(host, path string) bool {
+	if c.sharedHosts[host] {
+		return true
+	}
 	for _, p := range c.cfg.SharedPrefixes {
 		if strings.HasPrefix(path, p) {
 			return true
@@ -170,7 +212,7 @@ var keyIgnored = map[string]bool{
 func (c *ContentCache) Key(r *http.Request) string {
 	h := sha256.New()
 	h.Write([]byte(hostOf(r) + "\x00" + r.URL.RequestURI() + "\x00"))
-	if c.shared(r.URL.Path) {
+	if c.shared(hostOf(r), r.URL.Path) {
 		h.Write([]byte("shared\x00" + r.Header.Get("Accept-Encoding")))
 		return hex.EncodeToString(h.Sum(nil))
 	}
@@ -197,27 +239,29 @@ func (c *ContentCache) Key(r *http.Request) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// Lookup returns a cached response for an eligible request, or the key and
-// generation to store the fresh answer under.
-func (c *ContentCache) Lookup(r *http.Request) (resp *relaylink.ForwardResponse, key string, gen uint64, cacheable bool) {
+// Lookup returns a cached response for an eligible request, or the key,
+// generation and TTL (per the request's host - see ContentConfig.HostTTLSeconds)
+// to store the fresh answer under.
+func (c *ContentCache) Lookup(r *http.Request) (resp *relaylink.ForwardResponse, key string, gen uint64, ttl time.Duration, cacheable bool) {
 	if !c.eligible(r) {
-		return nil, "", 0, false
+		return nil, "", 0, 0, false
 	}
 	if !c.Fetcher.Trusted() { // cannot vouch for freshness: never serve from cache
 		c.bypassed.Add(1)
-		return nil, "", 0, false
+		return nil, "", 0, 0, false
 	}
 	key = c.Key(r)
 	gen = c.Fetcher.Gen()
+	ttl = c.cfg.ttlFor(hostOf(r))
 	if e, ok := c.Store.Get(key); ok {
 		var fr relaylink.ForwardResponse
 		if json.Unmarshal(e.Body, &fr) == nil {
 			c.hits.Add(1)
-			return &fr, key, gen, true
+			return &fr, key, gen, ttl, true
 		}
 	}
 	c.misses.Add(1)
-	return nil, key, gen, true
+	return nil, key, gen, ttl, true
 }
 
 func storableResponse(fr *relaylink.ForwardResponse, maxBody int) bool {
@@ -241,8 +285,9 @@ func storableResponse(fr *relaylink.ForwardResponse, maxBody int) bool {
 }
 
 // Save stores a fresh response unless something invalidated the cache (or a
-// write is in flight) since the request started.
-func (c *ContentCache) Save(key string, gen uint64, fr *relaylink.ForwardResponse) bool {
+// write is in flight) since the request started. ttl is the value Lookup
+// returned for the same request (its host's configured TTL).
+func (c *ContentCache) Save(key string, gen uint64, ttl time.Duration, fr *relaylink.ForwardResponse) bool {
 	if key == "" || !storableResponse(fr, c.maxBody) {
 		return false
 	}
@@ -250,7 +295,7 @@ func (c *ContentCache) Save(key string, gen uint64, fr *relaylink.ForwardRespons
 		return false
 	}
 	body, _ := json.Marshal(fr)
-	c.Store.Set(key, &relaylink.Response{Status: 200, Body: body, Tags: []string{ContentTag}}, c.ttl)
+	c.Store.Set(key, &relaylink.Response{Status: 200, Body: body, Tags: []string{ContentTag}}, ttl)
 	c.stores.Add(1)
 	return true
 }

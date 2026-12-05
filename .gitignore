@@ -28,6 +28,16 @@ minecraft-secure/minecraft-secure
 # convenience symlink to the top-level (gitignored) certs/ dir
 account-proxy/certs
 
+# Nintendo's own copyrighted binaries/code, pulled off a console/disc for RE -
+# never commit these to a public repo
+/wsc.rpx
+wiistreetu-server/vendor-disc/
+**/js/ncl/nwf.js
+**/js/tlb/nwf.js
+
+# local-only MCP server config (reveals home network hostname/SSH user)
+/.mcp.json
+
 # debug traffic captures (device certs, IPs, session tokens - not for a public repo)
 act-capture/
 boss-capture/

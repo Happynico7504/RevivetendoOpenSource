@@ -42,6 +42,17 @@ LINE_END_OPCODE = 0xC1  # hide-lyric-line marker, zero payload
 CORRIDOR_OPCODE = 0x0D  # scrolling pitch-corridor visual position - see corridor_event() below
 CORRIDOR_REBASE_OPCODE = 0x0C  # same payload shape as 0x0D, much rarer in real tracks (~1 per 9)
 
+# Confirmed 2026-11-25 across a 100-disc census: both appear in EVERY real
+# track's body EXACTLY ONCE (100 occurrences in 100 files, no more, no
+# less), always early, before the first MELODY_OPCODE - zero payload,
+# d1=1, like c0/c1/e3. note_or_rest()-only synthesis (no mirror_real)
+# never emits either at all, and was reported on real hardware as "zero
+# notes ever show" - the once-per-track, fires-before-any-note pattern
+# matches a one-time "arm the note/corridor display" signal exactly.
+# See song.py's _events() for where this gets emitted.
+SONG_START_OPCODE_A = 0x1D
+SONG_START_OPCODE_B = 0x1E
+
 # The on-screen note display's own payload is a single byte, always one of
 # these 8-9 discrete levels evenly spread across 0-255 (confirmed 2026-11-14
 # across 10 real disc songs - see project_wk_melody_vocal_opcodes.md). The
@@ -206,11 +217,26 @@ def note_pair(duration_ms, midi_pitch):
     Emits MELODY_ADVANCE_OPCODE (0x81) and VOCAL_ADVANCE_OPCODE (0x89)
     right after their respective note events — statistically confirmed
     2026-11-07 (decoding real tracks) to follow almost every 0x80/0x88 in
-    real content, something this function never emitted before. Given at
-    zero duration (unlike real tracks' own small 6-113ms values for 0x81,
-    not yet understood) specifically so total_ms()'s sum-of-note-
-    durations math stays exactly correct — these are pure markers here,
-    not meant to add real time.
+    real content, something this function never emitted before.
+
+    Confirmed 2026-11-25 (reported on real hardware as zero notes ever
+    showing, even after track.song_start_events() fixed a separate,
+    different missing-marker issue) that giving 0x81 a flat zero
+    duration - this function's own behavior until now - inverts the
+    real relationship: inspecting several real tracks' own event streams
+    directly, 0x81's own duration is typically LONGER than 0x80's own
+    (e.g. one real note: 0x80=25ms, 0x81=118ms), not zero - the note's
+    actual visible/sustain time is split across both events, with 0x80
+    holding a short onset and 0x81 the bulk, not all of it living on
+    0x80 alone. Splits duration_ms between them (onset capped at 30ms,
+    everything else going to 0x81) instead, and reorders to match real
+    tracks' own sequence (corridor, 0x80, 0x88, corridor, 0x81, 0x89 -
+    VOCAL_OPCODE comes right after MELODY_OPCODE, before the second
+    corridor event, not after it as this function previously had it).
+    VOCAL_ADVANCE_OPCODE (0x89) stays at zero duration for now, to
+    isolate 0x81 as the one variable being tested - real tracks' own
+    0x89 values (16-32ms seen) are smaller than 0x81's anyway and were
+    never the one inverted this drastically.
 
     Also wraps the note in two CORRIDOR_OPCODE (0x0D) events, mirroring
     real tracks' structure of surrounding nearly every note with pitch-
@@ -219,15 +245,34 @@ def note_pair(duration_ms, midi_pitch):
     Hardware symptom this is meant to fix: the on-screen note/pitch-
     corridor display rendered only one long undifferentiated note for
     the whole track - real tracks never go this long without 0x0C/0x0D,
-    which our own tracks never emitted at all before this."""
+    which our own tracks never emitted at all before this.
+
+    2026-11-25: that fix (plus the ordering/duration-split fix above)
+    was reported on hardware as still only the first note ever showing,
+    nothing after it - a different symptom than "no notes at all",
+    meaning something now works for exactly one note and then stops.
+    Measuring 0x80 (244) vs 0x88 (217) counts across a real 668-note-
+    equivalent track confirmed they're NOT 1:1 paired - real content
+    lets a sustained vocal syllable span several melody notes, so most
+    melody notes get no vocal event of their own at all. This function
+    had forced an 0x88/0x89 pair onto literally every note instead,
+    something no real track ever does. Dropped here to isolate it as
+    the next single variable being tested, since lyrics_mode=None
+    means this song has no real lyric-sync need for 0x88/0x89 at all -
+    if a renderer-side consumer of the vocal substream chokes on our
+    unreal one-per-note density (rather than simply ignoring vocal
+    events it doesn't need), that would fit a clean first note, then
+    nothing hypothesis better than anything already ruled out this
+    session (event ordering, 0x81's duration split, corridor's lane-
+    byte formula - each tested and shown not to be it)."""
     pitch = struct.pack("<H", midi_pitch)
+    onset = min(30, duration_ms) if duration_ms > 0 else 0
+    sustain = duration_ms - onset
     return [
         corridor_event(midi_pitch),
-        Event(duration_ms, 3, MELODY_OPCODE, pitch),
+        Event(onset, 3, MELODY_OPCODE, pitch),
         corridor_event(midi_pitch),
-        Event(0, 1, MELODY_ADVANCE_OPCODE, b""),
-        Event(0, 3, VOCAL_OPCODE, pitch),
-        Event(0, 1, VOCAL_ADVANCE_OPCODE, b""),
+        Event(sustain, 1, MELODY_ADVANCE_OPCODE, b""),
     ]
 
 
@@ -245,6 +290,18 @@ def note_or_rest(duration_ms, midi_pitch):
     return note_pair(duration_ms, midi_pitch)
 
 
+def song_start_events():
+    """SONG_START_OPCODE_A/B, in that order, zero payload - see their own
+    docstring. Durations (7ms, 2ms) match real tracks' own observed
+    values; harmless either way since the whole pair is only ~10ms
+    total. Call once, right after the preamble, before any note/rest -
+    see song.py's _events()."""
+    return [
+        Event(7, 1, SONG_START_OPCODE_A, b""),
+        Event(2, 1, SONG_START_OPCODE_B, b""),
+    ]
+
+
 def split_into_note_units(events):
     """Group a real track's body events (post-preamble) into note-centered
     units: each unit is any run of non-note scaffolding (corridor/rest/
@@ -259,6 +316,29 @@ def split_into_note_units(events):
     real template's own corridor/sweep placement relative to each note
     while still substituting the caller's own pitch/duration for the
     note itself."""
+    # Confirmed 2026-11-20 splitting on MELODY_OPCODE alone can cut a real
+    # PAIR_MAP pair across two units (e.g. a unit ending in an orphaned
+    # 0xe3 whose own 0xe2 only arrives after the next note's own melody
+    # event) - cycling/reusing units independently (mirror_rest,
+    # mirror_note_unit) then emits that first half without its partner
+    # whenever the following unit isn't the one immediately after it in
+    # this same split. No real track ever does this.
+    #
+    # Fixed here by independently dropping, from each unit on its own,
+    # a leading orphaned second-half (its opener was in the PREVIOUS
+    # unit) and/or a trailing orphaned first-half (its closer is in the
+    # NEXT unit), folding each dropped event's duration into its
+    # surviving neighbor rather than discarding the time. Two approaches
+    # tried and reverted first: a post-pass that MOVED an orphan's tail
+    # into the next unit cascaded through nearly the whole track once a
+    # pair spanning much more than one unit (0xc0/0xc1) was mistaken for
+    # a stray short pair; deferring a new unit's start mid-stream until
+    # the open pair closed merged multiple notes into one unit whenever
+    # a pair happened to span across them (common enough that 244 real
+    # units collapsed to 139). Dropping both orphaned halves independently
+    # keeps one unit per note and never merges or moves anything between
+    # units - the only cost is a handful of scaffolding events right at
+    # unit boundaries, which matters far less than either of those."""
     units = []
     current = []
     leading = []
@@ -281,7 +361,49 @@ def split_into_note_units(events):
     if current:
         current += leading
         units.append(current)
-    return units
+
+    return [_drop_orphaned_pairs(u) for u in units]
+
+
+def _drop_orphaned_pairs(unit):
+    """Drops any PAIR_MAP opener with no closer later in this SAME unit
+    (its closer is in the next unit) and any closer with no opener
+    earlier in this same unit (its opener was in the previous unit),
+    folding each dropped event's duration into the next surviving event
+    (or, for trailing orphans with nothing after them, the previous
+    one) rather than discarding the time - same convention as
+    remove_events_preserving_duration elsewhere in this module. A
+    single pass over the whole unit, not just its two ends - confirmed
+    2026-11-20 an orphan isn't always the very first/last event (other
+    scaffolding can sit between it and the unit boundary)."""
+    closer_to_opener = {v: k for k, v in PAIR_MAP.items()}
+    remove = set()
+    open_idx = {}  # opener_d2 -> index of its own last-seen unmatched occurrence
+    for i, e in enumerate(unit):
+        if e.d2 in PAIR_MAP:
+            open_idx[e.d2] = i
+        elif e.d2 in closer_to_opener:
+            opener = closer_to_opener[e.d2]
+            if opener in open_idx:
+                del open_idx[opener]
+            else:
+                remove.add(i)
+    remove.update(open_idx.values())
+    if not remove:
+        return unit
+    out = []
+    pending = 0
+    for i, e in enumerate(unit):
+        if i in remove:
+            pending += e.duration_ms
+            continue
+        if pending:
+            e = e._replace(duration_ms=e.duration_ms + pending)
+            pending = 0
+        out.append(e)
+    if pending and out:
+        out[-1] = out[-1]._replace(duration_ms=out[-1].duration_ms + pending)
+    return out
 
 
 def mirror_note_unit(unit, duration_ms, midi_pitch):
@@ -330,6 +452,39 @@ def mirror_note_unit(unit, duration_ms, midi_pitch):
     return out
 
 
+# Opcodes real tracks always emit in exact 1:1 pairs (confirmed 2026-11-20
+# across every file in a ~100-disc census: 0xe2/0xe3 ratio 1.000, stdev
+# 0.0, zero exceptions - same for the others below). Keys are the FIRST
+# opcode seen in real tracks, values the SECOND - confirmed by directly
+# reading real event sequences, NOT by opcode numeric order: 0xe3 fires
+# BEFORE its own 0xe2 (backwards from what the opcode values alone would
+# suggest), same for 0xe1-before-0xe0 and 0xee-before-0xed, while 0xe4/
+# 0xe5 and 0xc0/0xc1 (LINE_START/LINE_END) run forward as expected.
+# 0xe6/0xe7 looked like a real pair too but its direction wasn't
+# consistent across the handful of real discs that use it at all (9
+# total occurrences) - left out rather than guessed. Cycling/reusing a
+# real template's own units (mirror_real) can stop right between a
+# pair's two halves, orphaning one of them - something no real track
+# ever does, and the likely cause of a real-hardware freeze isolated to
+# mirror_real-based builds: the game very plausibly tracks this pairing
+# as a counter, and an unpaired half would desync it. MELODY/VOCAL
+# pairs aren't listed - mirror_rest already strips those opcodes
+# entirely (strip_opcodes below), so they can't appear here to begin
+# with, and mirror_note_unit never drops events (only scales durations).
+#
+# 0xc0/0xc1 (LINE_START/LINE_END) is EXCLUDED here despite being a real
+# pair too - confirmed 2026-11-20 it spans however long a lyric LINE is
+# shown for (many notes/units), not "close together" like the others.
+# Treating it the same way as the short pairs made _unpaired_cut (below)
+# mistake a legitimately-distant 0xc0 for an orphan and drag nearly the
+# WHOLE REST of the track's units forward chasing its 0xc1, emptying out
+# almost every unit in between. Leftover 0xc0/0xc1 from cycling is
+# handled separately (and correctly) by remove_events_preserving_duration
+# whenever lyrics_lines actually replaces them; this module's own local,
+# short-range fixes have no business touching that pair at all.
+PAIR_MAP = {0xE3: 0xE2, 0xE1: 0xE0, 0xEE: 0xED, 0xE4: 0xE5}
+
+
 def mirror_rest(unit_cycle, duration_ms):
     """Fills a rest of duration_ms by cycling through real note units
     with their own note/vocal events stripped out, keeping whatever
@@ -343,7 +498,10 @@ def mirror_rest(unit_cycle, duration_ms):
     the engine's own internal timing/advance logic being tied to
     processing these events rather than pure elapsed duration. Pads/
     trims the last cycled unit's own content so the total exactly
-    matches duration_ms."""
+    matches duration_ms - see _drop_orphaned_pairs for why that trim
+    itself needs to stay pair-aware (the same reasoning that applies to
+    split_into_note_units' own unit boundaries applies here too: a cut
+    mid-unit can just as easily orphan a pair's first half)."""
     strip_opcodes = (MELODY_OPCODE, MELODY_ADVANCE_OPCODE, VOCAL_OPCODE, VOCAL_ADVANCE_OPCODE)
     out = []
     remaining = duration_ms
@@ -364,13 +522,15 @@ def mirror_rest(unit_cycle, duration_ms):
             remaining -= unit_total
         else:
             acc = 0
+            tail = []
             for e in stripped:
                 if acc + e.duration_ms >= remaining:
-                    out.append(e._replace(duration_ms=remaining - acc))
+                    tail.append(e._replace(duration_ms=remaining - acc))
                     acc = remaining
                     break
-                out.append(e)
+                tail.append(e)
                 acc += e.duration_ms
+            out += _drop_orphaned_pairs(tail)
             remaining = 0
     return out
 

@@ -37,7 +37,13 @@ func (protocol *DataStoreProtocol) HandleRateObject(packet nex.PacketInterface) 
 		return
 	}
 
-	fetchRatings := parametersStream.ReadBool()
+	// Real WSC RateObject requests have been observed without this trailing bool - ReadBool
+	// has no error path and panics (crashing the whole process) if the buffer is exhausted,
+	// unlike the two ReadStructure calls above it, so this has to check first instead.
+	fetchRatings := false
+	if parametersStream.ByteOffset() < parametersStream.ByteCapacity() {
+		fetchRatings = parametersStream.ReadBool()
+	}
 
 	go protocol.RateObjectHandler(nil, client, callID, target.(*DataStoreRatingTarget), param.(*DataStoreRateObjectParam), fetchRatings)
 }
