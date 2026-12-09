@@ -1501,7 +1501,7 @@ _RADIO_BASE_TOOLS = [
                 "properties": {
                     "status": {
                         "type": "string",
-                        "description": "A few words only (well under the 50-character limit), may include one emoji - never the literal TTS text you're speaking",
+                        "description": "A HARD MAXIMUM of 50 characters - it gets cut off mid-word past that, so count before answering. A few words only. May include at most one literal emoji character (an actual unicode emoji like 🎙️, never a Discord shortcode like ':microphone2:' - that shows up as literal colons and text outside Discord's own chat rendering). Don't reuse the same status, or near-identical wording, you've set before - make it specific to right now.",
                     }
                 },
                 "required": ["status"],
@@ -1673,7 +1673,7 @@ async def _run_radio_tools(
         failed = False
         try:
             if name == "set_channel_status":
-                status = str(args.get("status") or "")[:500]
+                status = str(args.get("status") or "")[:50]  # hard cap - the model has blown past its own guideline before
                 await _set_voice_status(session.vc.channel, status or None, session)
                 content = f"Status set to: {status!r}" if status else "Status cleared."
             elif name == "get_channel_status":
