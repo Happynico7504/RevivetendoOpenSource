@@ -905,7 +905,14 @@ class _GuildMixer(discord.AudioSource):
 class _NotifyingSource(discord.AudioSource):
     """Wraps a sub-source so the mixer can host it while still letting the
     caller know when it's done playing (mixer.add_source has no built-in
-    equivalent of vc.play()'s `after` callback)."""
+    equivalent of vc.play()'s `after` callback). A read failure (e.g. the
+    underlying ffmpeg stream dying on a network reset) is treated the same
+    as a clean end-of-stream - notify once and return no data - instead of
+    propagating: letting it propagate meant the mixer would drop this
+    source and call its own on_done, but ONLY ever from here, so a raised
+    exception skipped the notify entirely and left whoever's awaiting
+    on_done (_play_and_wait) hanging forever, i.e. playback just dying with
+    no progression to the next song."""
 
     def __init__(self, source: discord.AudioSource, on_done):
         self._source = source
@@ -913,7 +920,11 @@ class _NotifyingSource(discord.AudioSource):
         self._notified = False
 
     def read(self) -> bytes:
-        chunk = self._source.read()
+        try:
+            chunk = self._source.read()
+        except Exception as e:
+            print(f"[bot] mixer: source read failed, ending it cleanly: {e}", flush=True)
+            chunk = b""
         if not chunk and not self._notified:
             self._notified = True
             self._on_done()
