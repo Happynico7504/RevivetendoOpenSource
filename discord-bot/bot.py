@@ -1597,6 +1597,8 @@ class _RadioSession:
         self.task: asyncio.Task | None = None  # _radio_loop
         self.planner_task: asyncio.Task | None = None  # _radio_planner_loop
         self.recent_actions: list[str] = []  # short log of what the AI host has actually done, newest last - see _record_action
+        self.timer_at: float = 0.0  # time.monotonic() deadline for a self-set check-in timer, 0.0 = none pending
+        self.timer_prompt: str = ""  # what to check when that timer fires
 
     def request(self, message: str):
         self.pending_request = message
@@ -1785,6 +1787,27 @@ _RADIO_BASE_TOOLS = [
                     "url": {"type": "string", "description": "The http(s) URL to fetch"},
                 },
                 "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "set_check_timer",
+            "description": "Schedules a one-off check-in with yourself after a short delay - use this when something's worth a second look shortly, but not right now (e.g. \"see if that joke landed\", \"check if the VC has emptied out\", \"see if they replied\"). When it fires, you'll get an immediate live-reaction turn (same as a listener's live request) with your own prompt text as the thing to react to - you can TALK, SKIP, adjust volume, or just let it pass. Setting a new one replaces any timer you already had pending. There's no way to cancel one early.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "delay_seconds": {
+                        "type": "integer",
+                        "description": "How long to wait before checking, in seconds. Must be between 45 and 120 - this isn't for anything more immediate or longer-term than that.",
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "A short reminder to yourself for what to check/consider when this fires - e.g. 'see if the chat reacted to that song pick' or 'check if anyone's still listening'.",
+                    },
+                },
+                "required": ["delay_seconds", "prompt"],
             },
         },
     },
@@ -2128,6 +2151,20 @@ async def _run_radio_tools(
                     except Exception as e:
                         content = f"Failed to report: {e}"
                         failed = True
+            elif name == "set_check_timer":
+                prompt_text = str(args.get("prompt") or "").strip()
+                try:
+                    delay = float(args.get("delay_seconds"))
+                except (TypeError, ValueError):
+                    delay = None
+                if not prompt_text or delay is None:
+                    content = "Need both delay_seconds and prompt to set a timer."
+                    failed = True
+                else:
+                    delay = max(45.0, min(120.0, delay))
+                    session.timer_at = _time.monotonic() + delay
+                    session.timer_prompt = prompt_text
+                    content = f"Timer set for {int(delay)}s from now."
             elif name == "read_recent_chat":
                 limit = args.get("limit")
                 limit = max(1, min(50, int(limit))) if isinstance(limit, (int, float)) else 25
@@ -2685,6 +2722,13 @@ async def _radio_planner_loop(session: "_RadioSession", mixer: "_GuildMixer"):
                 await asyncio.sleep(2)
                 continue
 
+            if session.timer_at and _time.monotonic() >= session.timer_at:
+                timer_prompt = session.timer_prompt
+                session.timer_at = 0.0
+                session.timer_prompt = ""
+                asyncio.ensure_future(_handle_live_request(session, timer_prompt, self_triggered=True))
+                continue
+
             request = session.pending_request
             if request:
                 session.pending_request = None
@@ -2818,7 +2862,7 @@ async def _radio_loop(session: "_RadioSession", guild_id: int):
         # so it stays connected until something else (/leavevc etc.) leaves.
 
 
-_RADIO_LIVE_ACTION_PROMPT = """You are Qwen, hosting "Revivetendo Radio" live in a Discord voice channel. {requester_name} just sent this message: "{message}"
+_RADIO_LIVE_ACTION_PROMPT = """You are Qwen, hosting "Revivetendo Radio" live in a Discord voice channel. {trigger_line}
 
 Current state: {current}
 Current volume: {volume}%
@@ -2879,11 +2923,15 @@ async def _radio_notify(session: "_RadioSession", text: str):
         pass
 
 
-async def _handle_live_request(session: "_RadioSession", message: str, requester: "discord.abc.User | None" = None):
+async def _handle_live_request(
+    session: "_RadioSession", message: str, requester: "discord.abc.User | None" = None, self_triggered: bool = False,
+):
     """Reacts to a /revivetendo_radio message:<...> request immediately and
     concurrently with whatever the main loop/planner are doing - the AI can
     skip/seek/change volume/talk right away instead of only being considered
-    whenever the planner next builds a queue item."""
+    whenever the planner next builds a queue item. self_triggered=True is
+    used for a set_check_timer firing instead of a real listener message -
+    same reaction flow, just worded differently since there's no requester."""
     if session.current_song_title and session.current_song_started is not None:
         elapsed = max(0.0, _time.monotonic() - session.current_song_started)
         current = f'"{session.current_song_title}" is playing ({int(elapsed)}s in)'
@@ -2891,11 +2939,16 @@ async def _handle_live_request(session: "_RadioSession", message: str, requester
         current = "nothing is playing right now (between songs or mid-announcement)"
 
     recent_actions = "; ".join(session.recent_actions[-15:]) if session.recent_actions else "(none yet)"
-    requester_name = requester.display_name if requester is not None else "A listener"
+    if self_triggered:
+        requester_name = "whoever's around"
+        trigger_line = f'A check-in timer you set earlier just fired with this reminder to yourself: "{message}"'
+    else:
+        requester_name = requester.display_name if requester is not None else "A listener"
+        trigger_line = f'{requester_name} just sent this message: "{message}"'
     prompt = _RADIO_LIVE_ACTION_PROMPT.format(
         message=message, current=current, volume=int(session.volume * 100),
         recent_actions=recent_actions, current_status=session.current_status or "(none set)",
-        requester_name=requester_name,
+        requester_name=requester_name, trigger_line=trigger_line,
     )
 
     try:
