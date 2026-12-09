@@ -2130,11 +2130,17 @@ async def _set_voice_status(channel: discord.VoiceChannel, status: str | None, s
         print(f"[bot] radio: couldn't set voice channel status: {e}", flush=True)
 
 
+_MENTION_TOKEN_RE = re.compile(r"<@!?\d+>|<@&\d+>")
+
+
 async def _radio_say(session: "_RadioSession", mixer: "_GuildMixer", text: str):
-    try:
-        await session.text_channel.send(f"🎙️ {text}")
-    except discord.HTTPException:
-        pass
+    if _MENTION_TOKEN_RE.search(text):
+        # It's already said out loud via TTS below - only worth a text
+        # message too if it actually pings someone (a ping can't be heard).
+        try:
+            await session.text_channel.send(f"🎙️ {text}")
+        except discord.HTTPException:
+            pass
     await _set_voice_status(session.vc.channel, f"🎙️ {text}"[:60], session)
 
     try:
@@ -2163,10 +2169,11 @@ async def _radio_interject(session: "_RadioSession", mixer: "_GuildMixer", text:
     style interjection. Deliberately doesn't touch session.current_source/
     skip_event/stop_event, so it can't collide with the song's own
     _play_and_wait loop running concurrently."""
-    try:
-        await session.text_channel.send(f"🗞️ {text}")
-    except discord.HTTPException:
-        pass
+    if _MENTION_TOKEN_RE.search(text):
+        try:
+            await session.text_channel.send(f"🗞️ {text}")
+        except discord.HTTPException:
+            pass
 
     try:
         embed = discord.Embed(title="Radio interjection (AI host, over music)", color=0x5865F2, timestamp=_now())
