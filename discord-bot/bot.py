@@ -662,6 +662,30 @@ async def startmiitv(interaction: discord.Interaction):
     await interaction.response.send_message(f"📺 **Mii TV** is starting in **{member.voice.channel.name}** — click to join: {invite.url}")
 
 
+_TTS_EMOJI_RE = re.compile(
+    "["
+    "\U0001F300-\U0001FAFF"
+    "\U00002600-\U000027BF"
+    "\U0001F1E6-\U0001F1FF"
+    "\U00002190-\U000021FF"
+    "\U00002B00-\U00002BFF"
+    "️"
+    "‍"
+    "]+",
+    flags=re.UNICODE,
+)
+
+
+def _strip_for_tts(text: str) -> str:
+    """Strips emoji and markdown formatting before synthesis - the AI radio
+    host's spoken text sometimes carries these despite being told it's
+    speech-only; they don't make sense read aloud and piper mangles them.
+    Channel messages/logs keep the original text; only the audio does not."""
+    text = _TTS_EMOJI_RE.sub("", text)
+    text = re.sub(r"[*_`~#>]+", "", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def _synthesize_tts_wav(text: str) -> str:
     fd, path = tempfile.mkstemp(suffix=".wav", prefix="tts-")
     os.close(fd)
@@ -1323,9 +1347,9 @@ Reply with EXACTLY ONE of these three formats and nothing else:
 SEARCH: <a web search query - only if you want background info (trending songs, artist facts, a topic someone mentioned) before deciding>
 
 SONG: <artist or band> - <song title>
-REASON: <one short, fun sentence about why you picked it>
+REASON: <one short, fun sentence about why you picked it - plain speech only, no emoji/markdown, it gets read aloud by TTS>
 
-TALK: <something to say out loud on air right now instead of playing a song - react to the chat above, read a message out, make an announcement, or gently moderate - 1-3 sentences, spoken style>
+TALK: <something to say out loud on air right now instead of playing a song - react to the chat above, read a message out, make an announcement, or gently moderate - 1-3 sentences, spoken style, plain speech only, no emoji/markdown, it gets read aloud by TTS>
 
 Default to SONG. Only pick TALK when there's something genuinely worth saying (a real request to react to, actual moderation, a fun observation) - if nothing comes to mind, just play music instead of talking for the sake of it.
 
@@ -1341,9 +1365,9 @@ Recent text chat in the channel (oldest first):
 Now reply with EXACTLY ONE of these two formats and nothing else:
 
 SONG: <artist or band> - <song title>
-REASON: <one short, fun sentence about why you picked it>
+REASON: <one short, fun sentence about why you picked it - plain speech only, no emoji/markdown, it gets read aloud by TTS>
 
-TALK: <something to say out loud on air right now instead - 1-3 sentences, spoken style>
+TALK: <something to say out loud on air right now instead - 1-3 sentences, spoken style, plain speech only, no emoji/markdown, it gets read aloud by TTS>
 """
 
 
@@ -1983,10 +2007,14 @@ async def _radio_say(session: "_RadioSession", mixer: "_GuildMixer", text: str):
         embed.add_field(name="Channel", value=session.vc.channel.mention)
         embed.add_field(name="Text", value=text, inline=False)
         await _tts_log(embed)
+        # Also mirror to the activity log - moderators watching that channel
+        # should see what the AI host is saying on air (song/vibe/reason
+        # commentary) as context, without needing to also watch the TTS log.
+        await _activity_log(embed)
     except Exception as e:
         print(f"[bot] radio: tts-log failed: {e}", flush=True)
 
-    wav_path = await asyncio.to_thread(_synthesize_tts_wav, text)
+    wav_path = await asyncio.to_thread(_synthesize_tts_wav, _strip_for_tts(text))
     try:
         source = _VolumeScaledSource(discord.FFmpegPCMAudio(wav_path), session)
         await _play_and_wait(session, mixer, source)
@@ -2010,10 +2038,11 @@ async def _radio_interject(session: "_RadioSession", mixer: "_GuildMixer", text:
         embed.add_field(name="Channel", value=session.vc.channel.mention)
         embed.add_field(name="Text", value=text, inline=False)
         await _tts_log(embed)
+        await _activity_log(embed)
     except Exception as e:
         print(f"[bot] radio: tts-log failed: {e}", flush=True)
 
-    wav_path = await asyncio.to_thread(_synthesize_tts_wav, text)
+    wav_path = await asyncio.to_thread(_synthesize_tts_wav, _strip_for_tts(text))
     session.ducking = True
     done = asyncio.Event()
     source = _VolumeScaledSource(discord.FFmpegPCMAudio(wav_path), session, duck=False)
@@ -2097,7 +2126,7 @@ Recent text chat in the channel (oldest first):
 
 Most of the time there's nothing worth interrupting the music for - silence is the right call far more often than not. Reply with EXACTLY ONE of:
 
-INTERJECT: <1 short sentence, spoken style - a quick update/shoutout/news flash>
+INTERJECT: <1 short sentence, spoken style - a quick update/shoutout/news flash - plain speech only, no emoji/markdown, it gets read aloud by TTS>
 SKIP: nothing worth saying right now
 
 If you do interject, don't reuse a sentence (or near-identical one) you've said before - make it specific to what's actually happening right now.
@@ -2284,7 +2313,7 @@ Decide your IMMEDIATE on-air reaction - this happens right now, not whenever the
 SKIP: <short reason>                  (stop the current song right now and move on - e.g. "skip this", "play something else", a strong new request)
 SEEK: <seconds, may be negative>       (jump forward/back within the CURRENT song - only makes sense if a song is playing; e.g. +30 or -15)
 VOLUME: <0-200>                        (set the playback volume to this percent right now)
-TALK: <1-2 sentences, spoken style>    (react out loud without changing playback - e.g. acknowledging a request, chatting back)
+TALK: <1-2 sentences, spoken style, plain speech only, no emoji/markdown, it gets read aloud by TTS>    (react out loud without changing playback - e.g. acknowledging a request, chatting back)
 QUEUE: <short note>                    (do nothing right now - just take this into account when picking the next song)
 
 Pick whichever best fits the message. When unsure, prefer QUEUE.
