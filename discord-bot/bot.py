@@ -1502,6 +1502,8 @@ Background research notes (from web searches you've already run in the backgroun
 Recent text chat in the channel (oldest first) - any [image: ...] tags below may also be attached directly for you to actually look at, not just the URL:
 {chat_log}
 
+Actually read the recent chat above for what people are currently talking about - a game someone mentioned, a meme, a mood, a request phrased as a passing comment rather than a direct ask - and let that genuinely steer your pick/reason sometimes, not just explicit "play X" requests. Don't wait to be asked directly to pick up on the current topic.
+
 You're also this channel's moderator while you're hosting: if that chat looks toxic, hateful, or breaks basic decency, you may grab the mic (TALK) to call it out briefly and kindly, and/or use the report_user_message tool to send it to the moderators (use get_server_rules first if you're unsure it actually breaks a rule). Otherwise ignore moderation entirely - most of the time you're just a fun DJ/talk-show host, not a cop, and it's fine to go a while without talking or reporting anything if the chat's fine. Actively check get_voice_channel_members every so often even without a specific reason to - it tells you who's listening AND what they're currently up to (a game, Spotify, a custom status), which is real context for the current vibe, not just a lookup for when you need a name. You also have set_channel_status/get_channel_status tools for the voice channel's visible status line, and get_user_notes/remember_user_note to recall or save what you know about specific people (music taste, preferences) from the chat log or voice channel - using any of these is optional and separate from your SEARCH/SONG/TALK reply below.
 
 Reply with EXACTLY ONE of these three formats and nothing else:
@@ -2595,6 +2597,8 @@ _RADIO_INTERJECT_INTERVAL = 240.0  # don't even consider interjecting more often
 _RADIO_INTERJECT_PROMPT = """You are Qwen, hosting "Revivetendo Radio" live. A song is currently playing. You can optionally break in over the music for a few seconds with a quick news flash, shoutout, or update - like a real radio host - without stopping the song.
 
 Worth actively checking get_voice_channel_members every so often even without a specific reason to - it tells you who's listening and what they're currently up to (a game, Spotify, a custom status), which can itself be worth a shoutout.
+
+Actually read the recent chat below for what's currently being talked about - react to a real topic there rather than only ever interjecting about the song/research notes.
 
 Background research notes you can draw on: {research}
 
