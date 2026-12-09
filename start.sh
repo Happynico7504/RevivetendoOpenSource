@@ -260,6 +260,27 @@ autostart() {
 
 echo "==> starting services..."
 
+# Shared local AI backend (Ollama) - a reusable Qwen-hosting runtime that any
+# service can call over HTTP at OLLAMA_HOST (127.0.0.1:11434), not just
+# discord-bot's /revivetendo_radio. Self-contained tarball install under
+# ai-backend/ollama (see ai-backend/README if present) - no root/systemd needed.
+AI_BACKEND_PID=""
+OLLAMA_DIR="$ROOT/ai-backend/ollama"
+if [ -x "$OLLAMA_DIR/bin/ollama" ]; then
+	mkdir -p "$ROOT/ai-backend/models"
+	# chrt --idle: Ollama only gets CPU time when nothing else (e.g. ffmpeg
+	# decoding radio audio, or any other service) wants it right then -
+	# unprivileged-settable, unlike a negative nice value. Keeps a slow local
+	# LLM call from starving real-time audio playback on this small VPS.
+	(autostart ai-backend "$LOG/ai-backend.log" \
+		chrt --idle 0 \
+		env LD_LIBRARY_PATH="$OLLAMA_DIR/lib/ollama" OLLAMA_HOST=127.0.0.1:11434 OLLAMA_MODELS="$ROOT/ai-backend/models" \
+		"$OLLAMA_DIR/bin/ollama" serve) &
+	AI_BACKEND_PID=$!
+else
+	echo "==> ai-backend not started: no binary at $OLLAMA_DIR/bin/ollama"
+fi
+
 (autostart account-grpc "$LOG/account-grpc.log"      "$BUILD/account-grpc") &
 ACCOUNT_PID=$!
 
@@ -358,7 +379,30 @@ else
 	echo "==> relayhub not started: no main key at $RELAYHUB_KEY (create it once with: $BUILD/relayhub keygen)"
 fi
 
-(autostart discord-bot "$LOG/discord-bot.log" python3 "$ROOT/discord-bot/bot.py") &
+# bgutil-ytdlp-pot-provider: a local HTTP server that mints YouTube PO tokens
+# for /revivetendo_radio's yt-dlp lookups (otherwise YouTube serves only
+# thumbnail storyboards, no actual audio, from this VPS's IP). Runs fine on
+# the system's Node; only yt-dlp's own JS challenge solver needs Node >=22
+# (see node-runtime/ below).
+POT_PROVIDER_PID=""
+POT_PROVIDER_MAIN="$ROOT/ai-backend/pot-provider/server/build/main.js"
+if [ -f "$POT_PROVIDER_MAIN" ]; then
+	(autostart pot-provider "$LOG/pot-provider.log" node "$POT_PROVIDER_MAIN") &
+	POT_PROVIDER_PID=$!
+else
+	echo "==> pot-provider not started: no build at $POT_PROVIDER_MAIN"
+fi
+
+DISCORD_BOT_PY="$ROOT/discord-bot/.venv/bin/python3"
+[ -x "$DISCORD_BOT_PY" ] || DISCORD_BOT_PY=python3
+# yt-dlp (used by /revivetendo_radio) needs Node >=22 for its JS challenge
+# solver; the system's node is older, so a standalone newer Node (see
+# discord-bot/node-runtime/, no root needed to install) goes first on PATH
+# for this process only if present.
+DISCORD_BOT_NODE_BIN="$ROOT/discord-bot/node-runtime/bin"
+DISCORD_BOT_PATH="$PATH"
+[ -d "$DISCORD_BOT_NODE_BIN" ] && DISCORD_BOT_PATH="$DISCORD_BOT_NODE_BIN:$PATH"
+(autostart discord-bot "$LOG/discord-bot.log" env PATH="$DISCORD_BOT_PATH" "$DISCORD_BOT_PY" "$ROOT/discord-bot/bot.py") &
 BOT_PID=$!
 
 MII_BOT_PID=""
@@ -374,6 +418,12 @@ fi
 SERVICES=(account-grpc friends-nex relay-admin account-proxy mk8-authentication mk8-secure
 	angry-birds-star-wars wsc-authentication wsc-secure mc-authentication mc-secure
 	swapdoodle badge-arcade-authentication badge-arcade-secure disney-infinity-3 discord-bot)
+if [ -n "$AI_BACKEND_PID" ]; then
+	SERVICES+=(ai-backend)
+fi
+if [ -n "$POT_PROVIDER_PID" ]; then
+	SERVICES+=(pot-provider)
+fi
 if [ -n "$MII_BOT_PID" ]; then
 	SERVICES+=(mii-bot)
 fi

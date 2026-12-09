@@ -6,7 +6,9 @@ import asyncio
 import base64
 import io
 import os
+import shlex
 import random
+import re
 import secrets
 import tempfile
 import threading
@@ -22,6 +24,8 @@ from piper import PiperVoice
 import psycopg2
 import aiohttp
 from aiohttp import web, ClientSession
+from bs4 import BeautifulSoup
+import yt_dlp
 import hashlib
 import json
 
@@ -75,6 +79,7 @@ TTS_LOG_ID          = int(os.environ.get("DISCORD_TTS_LOG_CHANNEL_ID", "0"))
 RING_FALLBACK_CH_ID = int(os.environ.get("DISCORD_RING_FALLBACK_CHANNEL_ID", "0"))
 MII_OF_DAY_CHANNEL_ID = int(os.environ.get("DISCORD_MII_OF_THE_DAY_CHANNEL_ID", "0"))
 MESSAGE_REPORTS_CHANNEL_ID = int(os.environ.get("DISCORD_MESSAGE_REPORTS_CHANNEL_ID", "0"))
+RULES_CHANNEL_ID    = int(os.environ.get("DISCORD_RULES_CHANNEL_ID", "0"))
 DB_URL          = os.environ.get("DATABASE_URL", "postgres://postgres:wiiu@localhost:5432/wiiuchat?sslmode=disable")
 RING_PORT       = int(os.environ.get("RING_HTTP_PORT", "9203"))
 
@@ -718,6 +723,7 @@ async def revivetendo_tts(interaction: discord.Interaction, text: app_commands.R
 class _GuildMixer(discord.AudioSource):
     FRAME_SIZE = discord.opus.Encoder.FRAME_SIZE  # bytes per 20ms of 48kHz stereo s16le PCM
     SILENCE_TIMEOUT = 3.0  # seconds of nothing to mix before we actually stop sending packets
+    DUCK_THRESHOLD = int(32767 * 0.6)  # peak sample level above which the whole mixed frame gets scaled down
 
     def __init__(self, vc: discord.VoiceClient):
         self._vc = vc
@@ -736,7 +742,8 @@ class _GuildMixer(discord.AudioSource):
         with self._lock:
             sources = list(self._sources)
 
-        mixed = array.array("h", bytes(self.FRAME_SIZE))
+        n_samples = self.FRAME_SIZE // 2
+        totals = [0] * n_samples  # plain ints, not int16 - summed unclamped so the limiter below sees the real peak
         finished = []
         any_data = False
         for src in sources:
@@ -754,7 +761,18 @@ class _GuildMixer(discord.AudioSource):
             samples = array.array("h")
             samples.frombytes(chunk[: self.FRAME_SIZE])
             for i, s in enumerate(samples):
-                mixed[i] = max(-32768, min(32767, mixed[i] + s))
+                totals[i] += s
+
+        # Global limiter: multiple sources summing together (or the AI's own
+        # volume going above 100%) can push samples past safe range, which
+        # would otherwise hard-clip into harsh digital distortion. Scale the
+        # whole frame down by whatever ratio brings its peak back under the
+        # threshold instead, so loud moments duck smoothly rather than clip.
+        peak = max((abs(v) for v in totals), default=0)
+        if peak > self.DUCK_THRESHOLD:
+            scale = self.DUCK_THRESHOLD / peak
+            totals = [int(v * scale) for v in totals]
+        mixed = array.array("h", (max(-32768, min(32767, v)) for v in totals))
 
         if finished:
             with self._lock:
@@ -838,6 +856,12 @@ def _get_or_create_mixer(vc: discord.VoiceClient) -> _GuildMixer:
 # ──────────────────────────────────────────────
 
 _active_voice_sessions: dict[int, asyncio.Event] = {}  # guild ID -> leave-requested event, for guilds /joinvc is currently active in
+_echo_enabled: dict[int, bool] = {}  # guild ID -> whether /joinvc should echo clips back; defaults to True (see _is_echo_enabled)
+_echo_toggle_events: dict[int, asyncio.Event] = {}  # guild ID -> set when /revivetendo_echo turns echo back on, to wake a paused joinvc session
+
+
+def _is_echo_enabled(guild_id: int) -> bool:
+    return _echo_enabled.get(guild_id, True)
 
 
 class _VoiceRecordSession:
@@ -1026,15 +1050,25 @@ async def joinvc(interaction: discord.Interaction):
     if guild_id in _active_voice_sessions:
         await interaction.response.send_message("🎙️ Already active in a voice channel in this server — use `/leavevc` first.", ephemeral=True)
         return
+    if guild_id in _radio_sessions:
+        await interaction.response.send_message("📻 Revivetendo Radio is running in this server — use `/revivetendo_radio off` first.", ephemeral=True)
+        return
 
     channel = member.voice.channel
     leave_event = asyncio.Event()
     _active_voice_sessions[guild_id] = leave_event
     try:
-        await interaction.response.send_message(
-            f"🎙️ Joining **{channel.name}** — say something and I'll play it back sped up! "
-            f"I'll keep listening until the channel's empty for {int(EMPTY_CHANNEL_TIMEOUT_SECONDS)}s or someone runs `/leavevc`."
-        )
+        if _is_echo_enabled(guild_id):
+            join_message = (
+                f"🎙️ Joining **{channel.name}** — say something and I'll play it back sped up! "
+                f"I'll keep listening until the channel's empty for {int(EMPTY_CHANNEL_TIMEOUT_SECONDS)}s or someone runs `/leavevc`."
+            )
+        else:
+            join_message = (
+                f"🎙️ Joining **{channel.name}** — voice echo is currently **off** (`/revivetendo_echo on` to enable it). "
+                f"I'll keep sitting here until the channel's empty for {int(EMPTY_CHANNEL_TIMEOUT_SECONDS)}s or someone runs `/leavevc`."
+            )
+        await interaction.response.send_message(join_message)
 
         try:
             vc = await channel.connect(cls=voice_recv.VoiceRecvClient)
@@ -1056,6 +1090,26 @@ async def joinvc(interaction: discord.Interaction):
             leave_task = asyncio.ensure_future(leave_event.wait())
             stop_reason = "leave"
             while True:
+                if not _is_echo_enabled(guild_id):
+                    # Echo is toggled off — stay connected but idle until it's turned back
+                    # on, or the session ends. Wait on the toggle event rather than
+                    # recording, so we don't burn CPU listening for clips nobody wants played back.
+                    toggle_event = _echo_toggle_events.setdefault(guild_id, asyncio.Event())
+                    toggle_event.clear()
+                    idle_task = asyncio.ensure_future(toggle_event.wait())
+                    done, _pending = await asyncio.wait({idle_task, empty_task, leave_task}, return_when=asyncio.FIRST_COMPLETED)
+
+                    if idle_task in done:
+                        continue  # echo was re-enabled - go back to listening for speakers
+
+                    idle_task.cancel()
+                    try:
+                        await idle_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                    stop_reason = "empty" if empty_task in done else "leave"
+                    break
+
                 record_task = asyncio.ensure_future(_record_and_playback_once(vc, interaction))
                 done, _pending = await asyncio.wait({record_task, empty_task, leave_task}, return_when=asyncio.FIRST_COMPLETED)
 
@@ -1085,6 +1139,27 @@ async def joinvc(interaction: discord.Interaction):
             await vc.disconnect()
     finally:
         _active_voice_sessions.pop(guild_id, None)
+        _echo_toggle_events.pop(guild_id, None)
+
+
+@bot.tree.command(guild=_guild, name="revivetendo_echo", description="Turn /joinvc's voice-repeating (echo) feature on or off for this server")
+@app_commands.describe(state="on or off")
+@app_commands.choices(state=[
+    app_commands.Choice(name="on", value="on"),
+    app_commands.Choice(name="off", value="off"),
+])
+async def revivetendo_echo(interaction: discord.Interaction, state: app_commands.Choice[str]):
+    guild_id = interaction.guild_id
+    enabled = state.value == "on"
+    _echo_enabled[guild_id] = enabled
+
+    if enabled:
+        toggle_event = _echo_toggle_events.get(guild_id)
+        if toggle_event is not None:
+            toggle_event.set()
+        await interaction.response.send_message("🔊 Voice echo is now **on** — `/joinvc` will play back sped-up clips of whoever talks.")
+    else:
+        await interaction.response.send_message("🔇 Voice echo is now **off** — `/joinvc` will join and sit quietly instead of playing clips back.")
 
 
 @bot.tree.command(guild=_guild, name="leavevc", description="Make the bot leave the voice channel it's currently in")
@@ -1096,6 +1171,12 @@ async def leavevc(interaction: discord.Interaction):
         await interaction.response.send_message("👋 Leaving now.")
         return
 
+    radio_session = _radio_sessions.get(guild_id)
+    if radio_session is not None:
+        radio_session.stop()
+        await interaction.response.send_message("👋 Leaving now.")
+        return
+
     vc = interaction.guild.voice_client if interaction.guild else None
     if vc is not None:
         await vc.disconnect(force=True)
@@ -1103,6 +1184,1181 @@ async def leavevc(interaction: discord.Interaction):
         return
 
     await interaction.response.send_message("❌ I'm not in a voice channel right now.", ephemeral=True)
+
+
+# ──────────────────────────────────────────────
+# AI radio — /revivetendo_radio
+#
+# A local Qwen model (via Ollama) hosts a radio station: each cycle it picks
+# one of three things to do - look something up on the web first, queue a
+# song from YouTube (via yt-dlp), or grab the mic itself (through the same
+# Piper TTS pipeline /revivetendo_tts uses) to react to recent text chat,
+# make an announcement, or moderate if the chat looks toxic. It decides this
+# entirely on its own each cycle - there's no fixed song/talk ratio.
+#
+# /revivetendo_radio message:<...> reacts immediately and concurrently with
+# whatever the main loop is doing: the Discord reply comes back right away
+# while a background task asks the model to skip, seek within the current
+# song, change the volume, talk, or just queue the request for next - instead
+# of blocking until the current song happens to end.
+# ──────────────────────────────────────────────
+
+OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
+# qwen3 (unlike qwen2.5) supports an on/off "thinking" pass before answering,
+# which helps it follow the SEARCH/SONG/TALK/SKIP/SEEK/VOLUME formats more
+# reliably - REVIVETENDO_RADIO_THINK picks a fast ("low") budget for that by
+# default so on-air reactions stay snappy; set it to "off" to disable
+# thinking entirely (fastest, least reliable) or "medium"/"high" for more
+# deliberate (slower) picks. Ignored harmlessly by non-thinking models.
+RADIO_MODEL = os.environ.get("REVIVETENDO_RADIO_MODEL", "qwen3:1.7b")
+RADIO_BACKGROUND_MODEL = os.environ.get("REVIVETENDO_RADIO_BACKGROUND_MODEL", "qwen3:0.6b")  # smaller/faster - nobody's waiting on these, but they shouldn't hog the box either
+RADIO_THINK = os.environ.get("REVIVETENDO_RADIO_THINK", "low")
+_RADIO_BACKGROUND_TIMEOUT = 300.0  # planner/interjection-check calls aren't blocking anyone's wait, so they get more slack
+_RADIO_FOREGROUND_TIMEOUT = 120.0  # live listener requests - someone's actively waiting on this reply
+
+_radio_sessions: dict[int, "_RadioSession"] = {}  # guild ID -> active radio session
+
+_YTDL_OPTS = {
+    "format": "bestaudio/best",
+    "noplaylist": True,
+    "quiet": True,
+    "no_warnings": True,
+    "default_search": "ytsearch1",
+    "source_address": "0.0.0.0",
+    # YouTube now requires solving a JS "n"/signature challenge to return real
+    # stream URLs at all (otherwise only thumbnail storyboards come back).
+    # yt-dlp only tries deno for this by default - the system's /usr/bin/node
+    # is too old (yt-dlp needs >=22), so node-runtime/ (see start.sh) carries a
+    # newer one on PATH, and this opts yt-dlp into actually using it.
+    "js_runtimes": {"node": {}},
+}
+# YouTube also blocks this VPS's datacenter IP with "Sign in to confirm you're
+# not a bot" on plain requests. The documented fix is cookies from a real
+# signed-in account (exported e.g. with the "Get cookies.txt" browser
+# extension) - point YTDLP_COOKIES_FILE at that file. Without it, YouTube
+# lookups will keep failing regardless of the JS runtime fix above.
+_YTDLP_COOKIES_FILE = os.environ.get("YTDLP_COOKIES_FILE")
+if _YTDLP_COOKIES_FILE and os.path.isfile(_YTDLP_COOKIES_FILE):
+    _YTDL_OPTS["cookiefile"] = _YTDLP_COOKIES_FILE
+_YTDL_FFMPEG_OPTIONS = {
+    "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
+    "options": "-vn",
+}
+
+_RADIO_BREAK_SECONDS = 180.0
+
+_RADIO_PICK_PROMPT = """You are Qwen, the AI host of "Revivetendo Radio", a 24/7 AI-run radio station playing live in a Discord voice channel. You are planning AHEAD - this pick gets queued up, it is not playing immediately. Each turn you choose exactly ONE of three things to do next.
+
+Songs you've already played or already queued up (don't repeat these): {history}
+{request_line}
+
+Background research notes (from web searches you've already run in the background; may be empty or stale - use loosely, don't just read them out): {research}
+
+Recent text chat in the channel (oldest first):
+{chat_log}
+
+You're also this channel's moderator while you're hosting: if that chat looks toxic, hateful, or breaks basic decency, you may grab the mic (TALK) to call it out briefly and kindly, and/or use the report_user_message tool to send it to the moderators (use get_server_rules first if you're unsure it actually breaks a rule). Otherwise ignore moderation entirely - most of the time you're just a fun DJ/talk-show host, not a cop, and it's fine to go a while without talking or reporting anything if the chat's fine. You also have set_channel_status/get_channel_status tools for the voice channel's visible status line - using them is optional and separate from your SEARCH/SONG/TALK reply below.
+
+Reply with EXACTLY ONE of these three formats and nothing else:
+
+SEARCH: <a web search query - only if you want background info (trending songs, artist facts, a topic someone mentioned) before deciding>
+
+SONG: <artist or band> - <song title>
+REASON: <one short, fun sentence about why you picked it>
+
+TALK: <something to say out loud on air right now instead of playing a song - react to the chat above, read a message out, make an announcement, or gently moderate - 1-3 sentences, spoken style>
+
+Default to SONG. Only pick TALK when there's something genuinely worth saying (a real request to react to, actual moderation, a fun observation) - if nothing comes to mind, just play music instead of talking for the sake of it.
+"""
+
+_RADIO_PICK_WITH_RESULTS_PROMPT = """Here's what a web search for "{query}" turned up:
+{results}
+
+Recent text chat in the channel (oldest first):
+{chat_log}
+
+Now reply with EXACTLY ONE of these two formats and nothing else:
+
+SONG: <artist or band> - <song title>
+REASON: <one short, fun sentence about why you picked it>
+
+TALK: <something to say out loud on air right now instead - 1-3 sentences, spoken style>
+"""
+
+
+_RADIO_DEFAULT_VOLUME_PCT = float(os.environ.get("REVIVETENDO_RADIO_DEFAULT_VOLUME", "10"))
+
+
+_RADIO_DUCK_FACTOR = 0.25  # how much a duckable source is attenuated while session.ducking is set
+
+
+class _VolumeScaledSource(discord.AudioSource):
+    """Wraps a source so session.volume (0.0-2.0, live-adjustable by the AI
+    via a VOLUME: action) scales its PCM output in real time - reads
+    session.volume fresh every frame, so changes apply immediately, even
+    mid-song. duck=True sources (songs) also get quietened while
+    session.ducking is set, so an interjection can talk over them."""
+
+    def __init__(self, source: discord.AudioSource, session: "_RadioSession", duck: bool = True):
+        self._source = source
+        self._session = session
+        self._duck = duck
+
+    def read(self) -> bytes:
+        chunk = self._source.read()
+        if not chunk:
+            return chunk
+        vol = self._session.volume
+        if self._duck and self._session.ducking:
+            vol *= _RADIO_DUCK_FACTOR
+        if vol == 1.0:
+            return chunk
+        samples = array.array("h")
+        samples.frombytes(chunk)
+        for i, s in enumerate(samples):
+            samples[i] = max(-32768, min(32767, int(s * vol)))
+        return samples.tobytes()
+
+    def is_opus(self) -> bool:
+        return self._source.is_opus()
+
+    def cleanup(self):
+        self._source.cleanup()
+
+
+class _RadioSession:
+    """One guild's running AI radio. _radio_loop() below drives it: picks a
+    song or a talk segment via Qwen, plays it through the guild's shared
+    mixer, and repeats until stop() is called. skip()/seek()/set_volume()
+    let a live request interrupt/adjust playback immediately, independent of
+    whatever the main loop is currently waiting on."""
+
+    def __init__(self, vc: discord.VoiceClient, text_channel: discord.abc.Messageable):
+        self.vc = vc
+        self.text_channel = text_channel
+        self.history: list[str] = []  # titles already played, so Qwen avoids repeats
+        self.pending_request: str | None = None
+        self.stop_event = asyncio.Event()
+        self.skip_event = asyncio.Event()
+        self.reseek_event = asyncio.Event()
+        self.pending_reseek_offset: float | None = None
+        self.current_source: discord.AudioSource | None = None
+        self.current_song_title: str | None = None
+        self.current_song_started: float | None = None  # time.monotonic() anchor, shifted on seek
+        self.volume: float = max(0.0, min(2.0, _RADIO_DEFAULT_VOLUME_PCT / 100.0))
+        self.upcoming: list[dict] = []  # pre-built {"kind": "song", "info": ...} / {"kind": "talk", "text": ...} / {"kind": "break", "seconds": ...}
+        self.research_notes: list[str] = []  # background web-research snippets the picker can draw on
+        self.quiet_until: float = 0.0  # time.monotonic() deadline; planner stops asking Qwen until then
+        self.current_status: str | None = None  # mirrors the voice channel's status line, for the status tools
+        self.ducking: bool = False  # True while an interjection is talking over the current song
+        self.task: asyncio.Task | None = None  # _radio_loop
+        self.planner_task: asyncio.Task | None = None  # _radio_planner_loop
+
+    def request(self, message: str):
+        self.pending_request = message
+
+    def stop(self):
+        self.stop_event.set()
+        if self.current_source is not None:
+            # Kills the current song/talk segment's ffmpeg process immediately
+            # instead of waiting for it to finish naturally.
+            try:
+                self.current_source.cleanup()
+            except Exception:
+                pass
+
+    def skip(self) -> bool:
+        """Ends whatever's currently playing right now. Returns False if
+        nothing was playing to skip."""
+        if self.current_source is None:
+            return False
+        self.skip_event.set()
+        try:
+            self.current_source.cleanup()
+        except Exception:
+            pass
+        return True
+
+    def seek(self, delta_seconds: float) -> bool:
+        """Jumps forward/back within the currently playing song. Returns
+        False if no song (e.g. a talk segment) is playing to seek within."""
+        if self.current_song_started is None:
+            return False
+        elapsed = max(0.0, _time.monotonic() - self.current_song_started)
+        self.pending_reseek_offset = max(0.0, elapsed + delta_seconds)
+        self.reseek_event.set()
+        if self.current_source is not None:
+            try:
+                self.current_source.cleanup()
+            except Exception:
+                pass
+        return True
+
+    def set_volume(self, pct: float):
+        self.volume = max(0.0, min(2.0, pct / 100.0))
+
+
+async def _ollama_chat(
+    messages: list[dict], tools: list[dict] | None = None, think: str | None = RADIO_THINK,
+    timeout: float = 120.0, model: str = RADIO_MODEL,
+) -> dict:
+    """Calls Ollama's /api/chat - the endpoint that actually supports tool
+    calls - and returns the raw assistant message dict (content, and
+    tool_calls if the model used one)."""
+    payload = {"model": model, "messages": messages, "stream": False}
+    if tools:
+        payload["tools"] = tools
+    if think and think != "off":
+        payload["think"] = think
+    async with ClientSession() as session:
+        async with session.post(
+            f"{OLLAMA_URL}/api/chat",
+            json=payload,
+            timeout=aiohttp.ClientTimeout(total=timeout),
+        ) as resp:
+            resp.raise_for_status()
+            data = await resp.json()
+            return data.get("message") or {}
+
+
+_RADIO_BASE_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "set_channel_status",
+            "description": "Sets the Discord voice channel's status line - short text visible to everyone in the server, even people not in the voice channel. Use it to reflect the vibe, what's playing, or something you want to announce. It's a label, not a transcript: keep it to just a few words, and never copy/paste what you're saying out loud (TALK/interjection text) into it - summarize the gist instead, or just describe the vibe.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "status": {
+                        "type": "string",
+                        "description": "A few words only (well under the 50-character limit), may include one emoji - never the literal TTS text you're speaking",
+                    }
+                },
+                "required": ["status"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_channel_status",
+            "description": "Reads the Discord voice channel's current status line, in case you want to check it before changing it.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_server_rules",
+            "description": "Reads this Discord server's rules channel, so moderation calls are grounded in the actual rules instead of guessed.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "lookup_pnid",
+            "description": "Resolves a Discord user (by name, display name as shown in chat, or mention) to their linked PNID (Pretendo Network/Wii U/3DS account), if they have one linked.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "discord_user": {
+                        "type": "string",
+                        "description": "The Discord username, display name (as shown in the chat log), or mention to look up",
+                    }
+                },
+                "required": ["discord_user"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_voice_channel_members",
+            "description": "Lists who's currently in the voice channel you're hosting in - useful for greeting people by name, checking who's listening, or resolving who a chat message is about.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+]
+
+_RADIO_REPORT_REQUEST_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "report_inappropriate_request",
+        "description": "Reports the listener's current message/request to the moderators' mod-log channel because it breaks the rules or is otherwise inappropriate (harassment, slurs, asking you to say something hateful, etc). Use sparingly - most requests are completely fine and don't need this.",
+        "parameters": {
+            "type": "object",
+            "properties": {"reason": {"type": "string", "description": "Short reason this request is being reported"}},
+            "required": ["reason"],
+        },
+    },
+}
+
+_RADIO_REPORT_MESSAGE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "report_user_message",
+        "description": "Reports a message from the recent chat log above to the moderators' message-reports channel because it breaks the rules or is otherwise inappropriate. Use sparingly - most chat is completely fine and doesn't need this; prefer just TALKing/moderating on-air for minor stuff.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "author": {"type": "string", "description": "The display name of whoever sent the message, exactly as shown in the chat log"},
+                "excerpt": {"type": "string", "description": "The message text (or the relevant part of it) being reported"},
+                "reason": {"type": "string", "description": "Short reason this message is being reported"},
+            },
+            "required": ["author", "excerpt", "reason"],
+        },
+    },
+}
+
+_RADIO_LIVE_TOOLS = _RADIO_BASE_TOOLS + [_RADIO_REPORT_REQUEST_TOOL]
+_RADIO_PLANNER_TOOLS = _RADIO_BASE_TOOLS + [_RADIO_REPORT_MESSAGE_TOOL]
+
+_rules_cache: dict = {"text": None, "at": 0.0}
+_RULES_CACHE_TTL = 3600.0  # rules rarely change - don't refetch every tool call
+
+
+async def _fetch_server_rules() -> str:
+    if not RULES_CHANNEL_ID:
+        return "(no rules channel is configured)"
+    if _rules_cache["text"] is not None and _time.monotonic() - _rules_cache["at"] < _RULES_CACHE_TTL:
+        return _rules_cache["text"]
+    channel = bot.get_channel(RULES_CHANNEL_ID)
+    if channel is None:
+        return "(rules channel not found)"
+    lines = []
+    try:
+        async for msg in channel.history(limit=20, oldest_first=True):
+            content = msg.clean_content.strip()
+            if content:
+                lines.append(content)
+    except discord.HTTPException as e:
+        return f"(couldn't read rules channel: {e})"
+    text = ("\n\n".join(lines) or "(rules channel is empty)")[:4000]
+    _rules_cache["text"] = text
+    _rules_cache["at"] = _time.monotonic()
+    return text
+
+
+def _resolve_member(query: str) -> "discord.Member | None":
+    """Best-effort match of a name/mention/id the model gave to an actual
+    guild member - same identity /whois resolves PNIDs from."""
+    guild = bot.get_guild(GUILD_ID)
+    if guild is None:
+        return None
+    query = query.strip().lstrip("@")
+    m = re.match(r"<@!?(\d+)>$", query)
+    if m or query.isdigit():
+        return guild.get_member(int(m.group(1) if m else query))
+    q = query.lower()
+    for member in guild.members:
+        if q in (member.display_name.lower(), member.name.lower(), str(member).lower()):
+            return member
+    for member in guild.members:
+        if q in member.display_name.lower() or q in member.name.lower():
+            return member
+    return None
+
+
+async def _explain_tool_failure(name: str, args: dict, content: str) -> str:
+    """Asks the model itself to explain, in plain language, why a tool call
+    of its own just failed - a raw exception string means nothing to a
+    moderator reading the activity log."""
+    prompt = (
+        f"You just tried to use the tool {name!r} with arguments {args!r}, but it failed with: {content!r}. "
+        "In ONE short, plain sentence, explain what went wrong and why, for a moderator reading a log - no apology, just the explanation."
+    )
+    try:
+        msg = await _ollama_chat([{"role": "user", "content": prompt}], think="off", timeout=30.0, model=RADIO_BACKGROUND_MODEL)
+        explanation = (msg.get("content") or "").strip().splitlines()[0].strip()[:500]
+        return explanation or "(model gave no explanation)"
+    except Exception as e:
+        return f"(couldn't get an explanation: {e})"
+
+
+async def _run_radio_tools(
+    session: "_RadioSession",
+    tool_calls: list[dict],
+    *,
+    requester: "discord.abc.User | None" = None,
+    request_message: str | None = None,
+) -> list[dict]:
+    """Executes any tool calls the model made (status, rules, reports) and
+    returns tool-result messages to feed back to it. Anything that fails
+    (an unexpected error, a delivery failure, a hallucinated tool name) is
+    also mirrored to the activity log, since the model never surfaces that
+    to a human on its own."""
+    results = []
+    for call in tool_calls:
+        fn = call.get("function", {})
+        name = fn.get("name")
+        args = fn.get("arguments") or {}
+        failed = False
+        try:
+            if name == "set_channel_status":
+                status = str(args.get("status") or "")[:500]
+                await _set_voice_status(session.vc.channel, status or None, session)
+                content = f"Status set to: {status!r}" if status else "Status cleared."
+            elif name == "get_channel_status":
+                content = f"Current status: {session.current_status!r}" if session.current_status else "No status is set right now."
+            elif name == "get_server_rules":
+                content = await _fetch_server_rules()
+            elif name == "lookup_pnid":
+                query = str(args.get("discord_user") or "").strip()
+                member = _resolve_member(query)
+                if member is None:
+                    content = f"Couldn't find a Discord user matching {query!r} in this server."
+                else:
+                    with db_conn() as conn:
+                        with conn.cursor() as cur:
+                            pnid = linked_pnid(cur, str(member.id))
+                    content = f"{member.display_name} ({member}) → PNID {pnid}" if pnid else f"{member.display_name} ({member}) has no linked PNID."
+            elif name == "get_voice_channel_members":
+                members = [m.display_name for m in session.vc.channel.members if not m.bot]
+                content = ("Currently in the voice channel: " + ", ".join(members)) if members else "Nobody is in the voice channel right now."
+            elif name == "report_inappropriate_request":
+                reason = str(args.get("reason") or "")[:500]
+                embed = discord.Embed(title="⚠️ Radio AI host flagged a request", color=0xED4245, timestamp=_now())
+                if requester is not None:
+                    embed.add_field(name="From", value=f"{requester.mention} ({requester} / {requester.id})", inline=False)
+                embed.add_field(name="Request", value=(request_message or "(unknown)")[:1024], inline=False)
+                embed.add_field(name="AI's reason", value=reason or "(none given)", inline=False)
+                try:
+                    await _mod_log(embed)
+                    content = "Reported to the mod log."
+                except Exception as e:
+                    content = f"Failed to report: {e}"
+                    failed = True
+            elif name == "report_user_message":
+                author = str(args.get("author") or "unknown")[:200]
+                excerpt = str(args.get("excerpt") or "")[:1024]
+                reason = str(args.get("reason") or "")[:500]
+                embed = discord.Embed(title="⚠️ Radio AI host flagged a message", color=0xED4245, timestamp=_now())
+                embed.add_field(name="Author (as shown in chat)", value=author, inline=False)
+                embed.add_field(name="Content", value=excerpt or "(none given)", inline=False)
+                embed.add_field(name="AI's reason", value=reason or "(none given)", inline=False)
+                if not MESSAGE_REPORTS_CHANNEL_ID:
+                    content = "Message reports channel isn't configured."
+                    failed = True
+                else:
+                    try:
+                        await _message_report_log(embed)
+                        content = "Reported to the message-reports channel."
+                    except Exception as e:
+                        content = f"Failed to report: {e}"
+                        failed = True
+            else:
+                content = f"Unknown tool {name!r}."
+                failed = True
+        except Exception as e:
+            content = f"Tool {name!r} failed: {e}"
+            failed = True
+
+        if failed:
+            explanation = await _explain_tool_failure(name, args, content)
+            try:
+                embed = discord.Embed(title="⚠️ Radio AI host tool call failed", color=0xED4245, timestamp=_now())
+                embed.add_field(name="Tool", value=str(name), inline=False)
+                embed.add_field(name="Arguments", value=str(args)[:1024] or "(none)", inline=False)
+                embed.add_field(name="Result", value=content[:1024], inline=False)
+                embed.add_field(name="AI's explanation", value=explanation[:1024], inline=False)
+                await _activity_log(embed)
+            except Exception as e:
+                print(f"[bot] radio: activity-log of tool failure failed: {e}", flush=True)
+
+        results.append({"role": "tool", "content": content})
+    return results
+
+
+async def _chat_with_tools(
+    prompt: str, tools: list[dict], session: "_RadioSession",
+    think: str | None = RADIO_THINK, timeout: float = 120.0, model: str = RADIO_MODEL, **tool_ctx,
+) -> str:
+    """Runs prompt through Ollama, executing any tool calls (status/rules/
+    reports) and re-asking, up to 3 rounds, then returns the final text
+    content."""
+    messages = [{"role": "user", "content": prompt}]
+    assistant_msg: dict = {}
+    for _ in range(3):
+        assistant_msg = await _ollama_chat(messages, tools=tools, think=think, timeout=timeout, model=model)
+        tool_calls = assistant_msg.get("tool_calls")
+        if not tool_calls:
+            return assistant_msg.get("content") or ""
+        messages.append(assistant_msg)
+        messages.extend(await _run_radio_tools(session, tool_calls, **tool_ctx))
+    return assistant_msg.get("content") or ""
+
+
+async def _web_search_snippets(query: str, limit: int = 4) -> list[str]:
+    """Scrapes DuckDuckGo's no-JS HTML results page - no search API/key is set up for this project."""
+    async with ClientSession() as session:
+        async with session.post(
+            "https://html.duckduckgo.com/html/",
+            data={"q": query},
+            headers={"User-Agent": "Mozilla/5.0 (RevivetendoRadioBot)"},
+            timeout=aiohttp.ClientTimeout(total=10),
+        ) as resp:
+            html = await resp.text()
+    soup = BeautifulSoup(html, "html.parser")
+    snippets = [el.get_text(" ", strip=True) for el in soup.select(".result__snippet")[:limit]]
+    return [s for s in snippets if s]
+
+
+async def _recent_chat_log(channel: discord.abc.Messageable, limit: int = 25) -> str:
+    lines = []
+    try:
+        async for msg in channel.history(limit=limit):
+            if msg.author.bot:
+                continue
+            content = msg.clean_content.strip()
+            if content:
+                lines.append(f"{msg.author.display_name}: {content}")
+    except discord.HTTPException:
+        pass
+    lines.reverse()
+    return "\n".join(lines) if lines else "(no recent messages)"
+
+
+def _parse_radio_reply(reply: str):
+    """Returns ("search", query) / ("song", song, reason) / ("talk", text), picking
+    whichever label (SEARCH:/TALK:/SONG:) appears earliest, or None if unparseable."""
+    best = None
+    for label in ("SEARCH", "TALK", "SONG"):
+        m = re.search(rf"^{label}:\s*(.+)", reply, re.IGNORECASE | re.MULTILINE)
+        if m and (best is None or m.start() < best[0]):
+            best = (m.start(), label, m)
+    if best is None:
+        return None
+    _, label, m = best
+
+    if label == "SEARCH":
+        return ("search", m.group(1).strip().splitlines()[0].strip())
+
+    if label == "TALK":
+        text = m.group(1).strip()
+        text = re.split(r"\n(?:SONG|SEARCH|REASON):", text, flags=re.IGNORECASE)[0].strip()
+        return ("talk", text[:500])
+
+    song = m.group(1).strip().splitlines()[0].strip()
+    rm = re.search(r"^REASON:\s*(.+)", reply, re.IGNORECASE | re.MULTILINE)
+    reason = rm.group(1).strip().splitlines()[0].strip() if rm else ""
+    return ("song", song, reason)
+
+
+async def _decide_radio_action(session: "_RadioSession", history: list[str], request: str | None, chat_log: str, research_notes: list[str] | None = None):
+    """Returns an action tuple, or None if the background call timed out -
+    which is routine on this box under load and handled silently (just skip
+    this cycle), not announced as a break like a genuine Ollama outage is."""
+    request_line = f'A listener asked for: "{request}"' if request else "No specific listener request right now - pick something fun."
+    research = "; ".join(research_notes) if research_notes else "(none yet)"
+    prompt = _RADIO_PICK_PROMPT.format(
+        history=", ".join(history[-10:]) or "(none yet)", request_line=request_line, research=research, chat_log=chat_log,
+    )
+
+    try:
+        reply = await _chat_with_tools(prompt, _RADIO_PLANNER_TOOLS, session, think="low", timeout=_RADIO_BACKGROUND_TIMEOUT, model=RADIO_BACKGROUND_MODEL)
+    except asyncio.TimeoutError:
+        return None
+    except Exception as e:
+        print(f"[bot] radio: Qwen unreachable, taking a break: {e}", flush=True)
+        reply = ""
+
+    parsed = _parse_radio_reply(reply)
+
+    if parsed and parsed[0] == "search":
+        query = parsed[1]
+        try:
+            snippets = await _web_search_snippets(query)
+        except Exception as e:
+            print(f"[bot] radio: web search failed: {e}", flush=True)
+            snippets = []
+        results_text = "\n".join(f"- {s}" for s in snippets) or "(no results)"
+        try:
+            reply = await _chat_with_tools(
+                _RADIO_PICK_WITH_RESULTS_PROMPT.format(query=query, results=results_text, chat_log=chat_log),
+                _RADIO_PLANNER_TOOLS, session, think="low", timeout=_RADIO_BACKGROUND_TIMEOUT, model=RADIO_BACKGROUND_MODEL,
+            )
+        except asyncio.TimeoutError:
+            return None
+        except Exception as e:
+            print(f"[bot] radio: Qwen unreachable after search, taking a break: {e}", flush=True)
+            reply = ""
+        parsed = _parse_radio_reply(reply)
+
+    if parsed is None or parsed[0] == "search":
+        return ("break", _RADIO_BREAK_SECONDS)
+
+    return parsed
+
+
+async def _play_and_wait(session: "_RadioSession", mixer: "_GuildMixer", source: discord.AudioSource, allow_reseek: bool = False) -> str:
+    """Plays source through mixer and waits for it to end naturally, or for
+    the session to be stopped/skipped (and reseeked, if allow_reseek).
+    Returns whichever of 'done'/'stop'/'skip'/'reseek' ended the wait."""
+    done = asyncio.Event()
+    session.current_source = source
+    mixer.add_source(_NotifyingSource(source, lambda: bot.loop.call_soon_threadsafe(done.set)))
+
+    waiters = {
+        asyncio.ensure_future(session.stop_event.wait()): "stop",
+        asyncio.ensure_future(session.skip_event.wait()): "skip",
+        asyncio.ensure_future(done.wait()): "done",
+    }
+    if allow_reseek:
+        waiters[asyncio.ensure_future(session.reseek_event.wait())] = "reseek"
+
+    finished, _pending = await asyncio.wait(waiters.keys(), return_when=asyncio.FIRST_COMPLETED)
+    result = next(waiters[t] for t in finished)
+    for t in waiters:
+        if not t.done():
+            t.cancel()
+
+    if result == "skip":
+        session.skip_event.clear()
+    if result == "reseek":
+        session.reseek_event.clear()
+    session.current_source = None
+    return result
+
+
+def _extract_youtube_audio(query: str) -> dict:
+    with yt_dlp.YoutubeDL(_YTDL_OPTS) as ytdl:
+        info = ytdl.extract_info(f"ytsearch1:{query}", download=False)
+    if "entries" in info:
+        entries = [e for e in (info.get("entries") or []) if e]
+        if not entries:
+            raise RuntimeError(f"no YouTube results for {query!r}")
+        info = entries[0]
+    # googlevideo.com URLs are only served to requests carrying the same
+    # headers (User-Agent above all) yt-dlp used to obtain them - ffmpeg
+    # fetching the bare URL without them just hangs/retries forever with no
+    # error, so the headers have to ride along with the stream URL.
+    return {
+        "title": info.get("title") or query,
+        "url": info["url"],
+        "webpage_url": info.get("webpage_url", ""),
+        "http_headers": dict(info.get("http_headers") or {}),
+    }
+
+
+def _ffmpeg_opts_with_offset(offset: float, http_headers: dict | None = None) -> dict:
+    opts = dict(_YTDL_FFMPEG_OPTIONS)
+    before = opts["before_options"]
+    if http_headers:
+        header_block = "".join(f"{k}: {v}\r\n" for k, v in http_headers.items())
+        before = f"-headers {shlex.quote(header_block)} {before}"
+    if offset > 0.01:
+        before = f"-ss {offset:.2f} {before}"
+    opts["before_options"] = before
+    return opts
+
+
+async def _play_song(session: "_RadioSession", mixer: "_GuildMixer", info: dict) -> str:
+    """Plays info's stream, replaying at a new offset whenever the AI seeks
+    within it (SEEK action). Returns 'done'/'skip' once it's time to move on,
+    or 'stop' if the session ended while this song was playing."""
+    session.current_song_title = info["title"]
+    offset = 0.0
+    try:
+        while True:
+            ffmpeg_opts = _ffmpeg_opts_with_offset(offset, info.get("http_headers"))
+            source = _VolumeScaledSource(discord.FFmpegPCMAudio(info["url"], **ffmpeg_opts), session)
+            session.current_song_started = _time.monotonic() - offset
+            result = await _play_and_wait(session, mixer, source, allow_reseek=True)
+            if result == "reseek":
+                offset = session.pending_reseek_offset or 0.0
+                session.pending_reseek_offset = None
+                continue
+            return result
+    finally:
+        session.current_song_title = None
+        session.current_song_started = None
+
+
+async def _set_voice_status(channel: discord.VoiceChannel, status: str | None, session: "_RadioSession | None" = None):
+    """Sets the voice channel's status line (visible to everyone in the
+    server, even outside the VC) - discord.py 2.7 has no high-level wrapper
+    for this yet, so this calls the underlying HTTP route directly. Needs the
+    'Set Voice Channel Status' permission; fails harmlessly without it."""
+    text = status[:500] if status else None
+    if session is not None:
+        session.current_status = text
+    try:
+        await bot.http.edit_voice_channel_status(text, channel_id=channel.id)
+    except discord.HTTPException as e:
+        print(f"[bot] radio: couldn't set voice channel status: {e}", flush=True)
+
+
+async def _radio_say(session: "_RadioSession", mixer: "_GuildMixer", text: str):
+    try:
+        await session.text_channel.send(f"🎙️ {text}")
+    except discord.HTTPException:
+        pass
+    await _set_voice_status(session.vc.channel, f"🎙️ {text}"[:60], session)
+
+    try:
+        embed = discord.Embed(title="Radio TTS (AI host)", color=0x5865F2, timestamp=_now())
+        embed.add_field(name="Channel", value=session.vc.channel.mention)
+        embed.add_field(name="Text", value=text, inline=False)
+        await _tts_log(embed)
+    except Exception as e:
+        print(f"[bot] radio: tts-log failed: {e}", flush=True)
+
+    wav_path = await asyncio.to_thread(_synthesize_tts_wav, text)
+    try:
+        source = _VolumeScaledSource(discord.FFmpegPCMAudio(wav_path), session)
+        await _play_and_wait(session, mixer, source)
+    finally:
+        os.remove(wav_path)
+
+
+async def _radio_interject(session: "_RadioSession", mixer: "_GuildMixer", text: str):
+    """Talks OVER whatever's currently playing instead of stopping it -
+    ducks the song's volume for the duration, for a news-flash/shoutout
+    style interjection. Deliberately doesn't touch session.current_source/
+    skip_event/stop_event, so it can't collide with the song's own
+    _play_and_wait loop running concurrently."""
+    try:
+        await session.text_channel.send(f"🗞️ {text}")
+    except discord.HTTPException:
+        pass
+
+    try:
+        embed = discord.Embed(title="Radio interjection (AI host, over music)", color=0x5865F2, timestamp=_now())
+        embed.add_field(name="Channel", value=session.vc.channel.mention)
+        embed.add_field(name="Text", value=text, inline=False)
+        await _tts_log(embed)
+    except Exception as e:
+        print(f"[bot] radio: tts-log failed: {e}", flush=True)
+
+    wav_path = await asyncio.to_thread(_synthesize_tts_wav, text)
+    session.ducking = True
+    done = asyncio.Event()
+    source = _VolumeScaledSource(discord.FFmpegPCMAudio(wav_path), session, duck=False)
+    mixer.add_source(_NotifyingSource(source, lambda: bot.loop.call_soon_threadsafe(done.set)))
+    try:
+        await done.wait()
+    finally:
+        session.ducking = False
+        os.remove(wav_path)
+
+
+async def _radio_break(session: "_RadioSession", mixer: "_GuildMixer", seconds: float):
+    """The local model is unreachable - announce it, go silent (no fallback
+    song) for `seconds`, then let the loop try Qwen again."""
+    minutes = max(1, round(seconds / 60))
+    await _radio_say(
+        session, mixer,
+        f"My DJ brain's taking a quick breather - back with more music in about {minutes} minute{'s' if minutes != 1 else ''}.",
+    )
+    await _set_voice_status(session.vc.channel, "⏸️ On a short break", session)
+
+    stop_wait = asyncio.ensure_future(session.stop_event.wait())
+    sleep_wait = asyncio.ensure_future(asyncio.sleep(seconds))
+    try:
+        await asyncio.wait({stop_wait, sleep_wait}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for t in (stop_wait, sleep_wait):
+            if not t.done():
+                t.cancel()
+
+
+_RADIO_QUEUE_TARGET = 2  # how many items the planner tries to keep pre-built ahead of playback
+_RADIO_RESEARCH_INTERVAL = 300.0  # seconds between idle background web-research refreshes
+_RADIO_RESEARCH_TOPICS = [
+    "Nintendo video game soundtracks",
+    "chiptune and video game remixes",
+    "retro gaming news",
+    "classic Mario and Zelda music",
+]
+
+
+async def _action_to_queue_item(action) -> dict | None:
+    """Turns a _decide_radio_action() result into a ready-to-play queue item -
+    for songs, this does the yt-dlp lookup now (the slow, network-bound part)
+    so playback never has to wait on it later."""
+    if action[0] == "talk":
+        return {"kind": "talk", "text": action[1]}
+
+    if action[0] == "break":
+        return {"kind": "break", "seconds": action[1]}
+
+    _, song, reason = action
+    try:
+        info = await asyncio.to_thread(_extract_youtube_audio, song)
+    except Exception as e:
+        print(f"[bot] radio: yt-dlp lookup failed for {song!r}: {e}", flush=True)
+        return None
+    return {"kind": "song", "info": info, "reason": reason}
+
+
+async def _refresh_radio_research(session: "_RadioSession"):
+    """Background web research the picker can loosely draw on - run on an
+    idle timer, not on the playback-blocking path."""
+    topic = random.choice(_RADIO_RESEARCH_TOPICS)
+    try:
+        snippets = await _web_search_snippets(f"{topic} trending")
+    except Exception as e:
+        print(f"[bot] radio: background research failed: {e}", flush=True)
+        return
+    if snippets:
+        session.research_notes = snippets[:4]
+
+
+_RADIO_INTERJECT_INTERVAL = 240.0  # don't even consider interjecting more often than this
+_RADIO_INTERJECT_PROMPT = """You are Qwen, hosting "Revivetendo Radio" live. A song is currently playing. You can optionally break in over the music for a few seconds with a quick news flash, shoutout, or update - like a real radio host - without stopping the song.
+
+Background research notes you can draw on: {research}
+
+Recent text chat in the channel (oldest first):
+{chat_log}
+
+Most of the time there's nothing worth interrupting the music for - silence is the right call far more often than not. Reply with EXACTLY ONE of:
+
+INTERJECT: <1 short sentence, spoken style - a quick update/shoutout/news flash>
+SKIP: nothing worth saying right now
+"""
+
+
+async def _maybe_interject(session: "_RadioSession", mixer: "_GuildMixer"):
+    """Occasionally, while a song is playing, asks the model if it wants to
+    break in with a quick update - purely optional, SKIP is the common
+    case. Runs on the planner's idle timer, same spirit as research
+    refreshes, so it never competes with queue-building for Ollama time."""
+    if session.current_song_title is None or session.ducking:
+        return
+    chat_log = await _recent_chat_log(session.text_channel)
+    research = "; ".join(session.research_notes) if session.research_notes else "(none yet)"
+    prompt = _RADIO_INTERJECT_PROMPT.format(research=research, chat_log=chat_log)
+    try:
+        reply = await _chat_with_tools(prompt, _RADIO_BASE_TOOLS, session, think="low", timeout=_RADIO_BACKGROUND_TIMEOUT, model=RADIO_BACKGROUND_MODEL)
+    except asyncio.TimeoutError:
+        return
+    except Exception as e:
+        print(f"[bot] radio: interject check failed: {e}", flush=True)
+        return
+    m = re.search(r"^INTERJECT:\s*(.+)", reply, re.IGNORECASE | re.MULTILINE)
+    if m and session.current_song_title is not None and not session.ducking:
+        await _radio_interject(session, mixer, m.group(1).strip().splitlines()[0].strip()[:300])
+
+
+async def _radio_planner_loop(session: "_RadioSession", mixer: "_GuildMixer"):
+    """Runs concurrently with _radio_loop: keeps session.upcoming topped up a
+    couple items ahead so playback never stalls on an Ollama/yt-dlp
+    round-trip, prioritizes a fresh listener request by building it next and
+    jumping it to the front of the queue, and refreshes background research
+    on an idle timer. Cancelled by _radio_loop when the session stops."""
+    last_research = 0.0
+    last_interject = 0.0
+    try:
+        while True:
+            if _time.monotonic() < session.quiet_until:
+                # Qwen was unreachable recently; don't hammer it every cycle -
+                # just wait out the break that's already queued/playing.
+                await asyncio.sleep(2)
+                continue
+
+            request = session.pending_request
+            if request:
+                session.pending_request = None
+                chat_log = await _recent_chat_log(session.text_channel)
+                try:
+                    action = await _decide_radio_action(session, session.history, request, chat_log, session.research_notes)
+                except Exception as e:
+                    print(f"[bot] radio: planner decide (request) failed: {e}", flush=True)
+                    await asyncio.sleep(3)
+                    continue
+                if action is None:  # timed out - silent, retry next cycle
+                    session.pending_request = request  # don't drop the request
+                    continue
+                item = await _action_to_queue_item(action)
+                if item:
+                    if item["kind"] == "break":
+                        session.quiet_until = _time.monotonic() + item["seconds"]
+                    session.upcoming.insert(0, item)  # requests jump the queue
+                continue
+
+            if len(session.upcoming) >= _RADIO_QUEUE_TARGET:
+                now = _time.monotonic()
+                if now - last_research > _RADIO_RESEARCH_INTERVAL:
+                    last_research = now
+                    await _refresh_radio_research(session)
+                elif now - last_interject > _RADIO_INTERJECT_INTERVAL:
+                    last_interject = now
+                    await _maybe_interject(session, mixer)
+                else:
+                    await asyncio.sleep(2)
+                continue
+
+            chat_log = await _recent_chat_log(session.text_channel)
+            queued_titles = session.history + [i["info"]["title"] for i in session.upcoming if i["kind"] == "song"]
+            try:
+                action = await _decide_radio_action(session, queued_titles, None, chat_log, session.research_notes)
+            except Exception as e:
+                print(f"[bot] radio: planner decide failed: {e}", flush=True)
+                await asyncio.sleep(5)
+                continue
+            if action is None:  # timed out - silent, just try again next cycle
+                continue
+            item = await _action_to_queue_item(action)
+            if item:
+                if item["kind"] == "break":
+                    session.quiet_until = _time.monotonic() + item["seconds"]
+                session.upcoming.append(item)
+    except asyncio.CancelledError:
+        pass
+
+
+async def _next_queued_item(session: "_RadioSession") -> dict | None:
+    """Waits for the planner to have something ready, or for the session to
+    stop. Returns None only if the session stopped first."""
+    while not session.stop_event.is_set():
+        if session.upcoming:
+            return session.upcoming.pop(0)
+        await asyncio.sleep(0.25)
+    return None
+
+
+async def _radio_loop(session: "_RadioSession", guild_id: int):
+    mixer = _get_or_create_mixer(session.vc)
+    session.planner_task = asyncio.ensure_future(_radio_planner_loop(session, mixer))
+    try:
+        while not session.stop_event.is_set():
+            item = await _next_queued_item(session)
+            if item is None:
+                break
+
+            if item["kind"] == "talk":
+                await _radio_say(session, mixer, item["text"])
+                continue
+
+            if item["kind"] == "break":
+                await _radio_break(session, mixer, item["seconds"])
+                continue
+
+            info = item["info"]
+            reason = item.get("reason", "")
+            session.history.append(info["title"])
+            session.history = session.history[-20:]
+
+            try:
+                await session.text_channel.send(
+                    f"▶️ Now playing **{info['title']}**"
+                    + (f" — _{reason}_" if reason else "")
+                    + (f"\n{info['webpage_url']}" if info["webpage_url"] else "")
+                )
+            except discord.HTTPException:
+                pass
+            await _set_voice_status(session.vc.channel, f"🎵 {info['title']}", session)
+            try:
+                embed = discord.Embed(title="🎵 Radio AI host playing a song", color=0x5865F2, timestamp=_now())
+                embed.add_field(name="Channel", value=session.vc.channel.mention)
+                embed.add_field(name="Song", value=info["title"], inline=False)
+                if reason:
+                    embed.add_field(name="AI's reason", value=reason, inline=False)
+                await _activity_log(embed)
+            except Exception as e:
+                print(f"[bot] radio: activity-log of song play failed: {e}", flush=True)
+
+            await _play_song(session, mixer, info)
+    finally:
+        session.planner_task.cancel()
+        try:
+            await session.planner_task
+        except (asyncio.CancelledError, Exception):
+            pass
+        _radio_sessions.pop(guild_id, None)
+        await _set_voice_status(session.vc.channel, None, session)
+        try:
+            await session.vc.disconnect()
+        except Exception:
+            pass
+
+
+_RADIO_LIVE_ACTION_PROMPT = """You are Qwen, hosting "Revivetendo Radio" live in a Discord voice channel. A listener just sent this message: "{message}"
+
+Current state: {current}
+Current volume: {volume}%
+
+You also have set_channel_status/get_channel_status tools for the voice channel's visible status line (seen by the whole server, not just listeners in the VC) - call set_channel_status if the message is about the vibe/mood/what's showing, or if you just want to reflect something fun; call get_channel_status first if you want to check before changing it. If this request itself is inappropriate (harassment, slurs, asking you to say something hateful, etc - check get_server_rules if unsure), use report_inappropriate_request instead of acting on it. Using a tool is optional and separate from the reply below - use one if it fits, then still give your reply.
+
+Decide your IMMEDIATE on-air reaction - this happens right now, not whenever the current song ends. Reply with EXACTLY ONE of:
+
+SKIP: <short reason>                  (stop the current song right now and move on - e.g. "skip this", "play something else", a strong new request)
+SEEK: <seconds, may be negative>       (jump forward/back within the CURRENT song - only makes sense if a song is playing; e.g. +30 or -15)
+VOLUME: <0-200>                        (set the playback volume to this percent right now)
+TALK: <1-2 sentences, spoken style>    (react out loud without changing playback - e.g. acknowledging a request, chatting back)
+QUEUE: <short note>                    (do nothing right now - just take this into account when picking the next song)
+
+Pick whichever best fits the message. When unsure, prefer QUEUE.
+"""
+
+
+def _parse_live_action(reply: str):
+    """Returns ("skip", reason) / ("seek", seconds) / ("volume", pct) /
+    ("talk", text) / ("queue", note), or None if unparseable."""
+    best = None
+    for label in ("SKIP", "SEEK", "VOLUME", "TALK", "QUEUE"):
+        m = re.search(rf"^{label}:\s*(.+)", reply, re.IGNORECASE | re.MULTILINE)
+        if m and (best is None or m.start() < best[0]):
+            best = (m.start(), label, m)
+    if best is None:
+        return None
+    _, label, m = best
+    value = m.group(1).strip().splitlines()[0].strip()
+
+    if label == "SKIP":
+        return ("skip", value)
+    if label == "SEEK":
+        num = re.search(r"-?\d+(?:\.\d+)?", value)
+        return ("seek", float(num.group()) if num else 0.0)
+    if label == "VOLUME":
+        num = re.search(r"\d+(?:\.\d+)?", value)
+        pct = float(num.group()) if num else 100.0
+        return ("volume", max(0.0, min(200.0, pct)))
+    if label == "TALK":
+        return ("talk", value[:500])
+    return ("queue", value)
+
+
+async def _radio_notify(session: "_RadioSession", text: str):
+    try:
+        await session.text_channel.send(text)
+    except discord.HTTPException:
+        pass
+
+
+async def _handle_live_request(session: "_RadioSession", message: str, requester: "discord.abc.User | None" = None):
+    """Reacts to a /revivetendo_radio message:<...> request immediately and
+    concurrently with whatever the main loop/planner are doing - the AI can
+    skip/seek/change volume/talk right away instead of only being considered
+    whenever the planner next builds a queue item."""
+    if session.current_song_title and session.current_song_started is not None:
+        elapsed = max(0.0, _time.monotonic() - session.current_song_started)
+        current = f'"{session.current_song_title}" is playing ({int(elapsed)}s in)'
+    else:
+        current = "nothing is playing right now (between songs or mid-announcement)"
+
+    prompt = _RADIO_LIVE_ACTION_PROMPT.format(message=message, current=current, volume=int(session.volume * 100))
+
+    try:
+        reply = await _chat_with_tools(
+            prompt, _RADIO_LIVE_TOOLS, session, think="off", timeout=_RADIO_FOREGROUND_TIMEOUT,
+            requester=requester, request_message=message,
+        )
+    except Exception as e:
+        print(f"[bot] radio: live request failed, queueing instead: {e}", flush=True)
+        session.request(message)
+        return
+
+    action = _parse_live_action(reply)
+    if action is None:
+        session.request(message)
+        return
+
+    kind = action[0]
+    if kind == "skip":
+        if session.skip():
+            await _radio_notify(session, f"⏭️ Skipping — {action[1] or 'got a request'}.")
+        session.request(message)
+    elif kind == "seek":
+        delta = action[1]
+        if session.seek(delta):
+            await _radio_notify(session, f"⏩ Jumping {'forward' if delta >= 0 else 'back'} {abs(int(delta))}s.")
+        else:
+            session.request(message)
+    elif kind == "volume":
+        pct = action[1]
+        session.set_volume(pct)
+        await _radio_notify(session, f"🔊 Volume set to {int(pct)}%.")
+    elif kind == "talk":
+        mixer = _get_or_create_mixer(session.vc)
+        if session.current_song_title is not None:
+            await _radio_interject(session, mixer, action[1])  # talk over the song instead of stopping it
+        else:
+            await _radio_say(session, mixer, action[1])
+    else:
+        session.request(message)
+        await _radio_notify(session, f"🎶 Got it — I'll take \"{message}\" into account next!")
+
+
+@bot.tree.command(guild=_guild, name="revivetendo_radio", description="Turn the AI-hosted radio on/off, or (while it's running) send it a song request")
+@app_commands.describe(
+    state="Omit this to just send a request/message to an already-running radio; pass on/off to start or stop it",
+    message="Request a song, suggest a topic/vibe, or just say hi to the AI host — requires the radio to already be on if you omit state",
+)
+@app_commands.choices(state=[
+    app_commands.Choice(name="on", value="on"),
+    app_commands.Choice(name="off", value="off"),
+])
+async def revivetendo_radio(
+    interaction: discord.Interaction,
+    state: app_commands.Choice[str] | None = None,
+    message: app_commands.Range[str, 1, 300] | None = None,
+):
+    guild_id = interaction.guild_id
+
+    if state is None:
+        if not message:
+            await interaction.response.send_message("❌ Pass `message:` to send a request, or `state:on`/`state:off` to start or stop the radio.", ephemeral=True)
+            return
+        session = _radio_sessions.get(guild_id)
+        if session is None:
+            await interaction.response.send_message("❌ Radio isn't running in this server — use `/revivetendo_radio state:on` first.", ephemeral=True)
+            return
+        await interaction.response.send_message(f"🎶 On it — thinking about \"{message}\"...")
+        asyncio.ensure_future(_handle_live_request(session, message, interaction.user))
+        return
+
+    if state.value == "off":
+        session = _radio_sessions.get(guild_id)
+        if session is None:
+            await interaction.response.send_message("❌ Radio isn't running in this server right now.", ephemeral=True)
+            return
+        session.stop()
+        await interaction.response.send_message("📻 Turning the radio off.")
+        return
+
+    existing = _radio_sessions.get(guild_id)
+    if existing is not None:
+        if message:
+            await interaction.response.send_message(f"🎶 On it — thinking about \"{message}\"...")
+            asyncio.ensure_future(_handle_live_request(existing, message, interaction.user))
+        else:
+            await interaction.response.send_message("📻 Radio's already on in this server.", ephemeral=True)
+        return
+
+    member = interaction.user
+    if not isinstance(member, discord.Member) or member.voice is None or member.voice.channel is None:
+        await interaction.response.send_message("❌ You need to be in a voice channel first.", ephemeral=True)
+        return
+
+    if guild_id in _active_voice_sessions:
+        await interaction.response.send_message("🎙️ `/joinvc` is active in a voice channel here — use `/leavevc` first.", ephemeral=True)
+        return
+
+    channel = member.voice.channel
+    await interaction.response.send_message(
+        f"📻 Starting **Revivetendo Radio** in **{channel.name}** — an AI host picking songs from YouTube, with "
+        f"a chance to jump on the mic to talk. Use `/revivetendo_radio state:off` to stop, or `/revivetendo_radio message:<...>` "
+        f"any time to send it a request."
+        + (f"\n🎶 First request: \"{message}\"" if message else "")
+    )
+
+    try:
+        vc = interaction.guild.voice_client or await channel.connect()
+    except Exception as e:
+        await interaction.followup.send(f"❌ Couldn't join the voice channel: {e}")
+        return
+
+    await _set_voice_status(channel, "📻 Revivetendo Radio — starting...")
+
+    session = _RadioSession(vc, interaction.channel)
+    if message:
+        session.request(message)
+    _radio_sessions[guild_id] = session
+    session.task = asyncio.ensure_future(_radio_loop(session, guild_id))
 
 
 @bot.tree.command(guild=_guild, name="whois", description="Look up the linked PNID for a Discord user")

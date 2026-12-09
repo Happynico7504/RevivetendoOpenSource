@@ -80,3 +80,8 @@ rvta-dumps/
 
 # Disney Infinity 3.0 server: the owner does not want it hosted on GitHub
 disney-infinity-3/
+
+# AI radio host backend: Ollama binary + downloaded models (multi-GB), and the
+# Node runtime fetched for it - re-fetched locally, not meant to live in git
+ai-backend/
+discord-bot/node-runtime/
