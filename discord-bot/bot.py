@@ -708,11 +708,14 @@ _TTS_EMOJI_RE = re.compile(
 
 
 def _strip_for_tts(text: str) -> str:
-    """Strips emoji and markdown formatting before synthesis - the AI radio
-    host's spoken text sometimes carries these despite being told it's
-    speech-only; they don't make sense read aloud and piper mangles them.
-    Channel messages/logs keep the original text; only the audio does not."""
+    """Strips emoji, markdown, and Discord mention tokens before synthesis -
+    the AI radio host's spoken text sometimes carries these despite being
+    told it's speech-only; none of them make sense read aloud (piper
+    mangles emoji/markdown, and a mention token like <@123> can't be
+    pronounced at all). Channel messages/logs keep the original text; only
+    the audio does not."""
     text = _TTS_EMOJI_RE.sub("", text)
+    text = re.sub(r"<@!?\d+>|<#\d+>|<@&\d+>", "", text)
     text = re.sub(r"[*_`~#>]+", "", text)
     return re.sub(r"\s+", " ", text).strip()
 
@@ -1618,6 +1621,23 @@ _RADIO_BASE_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "mention_user",
+            "description": "Resolves a Discord user (by name, display name as shown in chat, or mention) to a real @mention token. To actually ping them, include the EXACT token this returns, verbatim, in your TALK/REASON/QUEUE text - don't guess or type out '@name' yourself, that won't ping anyone. The token gets dropped from what's read aloud by TTS (pings can't be spoken), so it only does anything in the text sent to the channel.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "discord_user": {
+                        "type": "string",
+                        "description": "The Discord username, display name (as shown in the chat log), or mention to resolve",
+                    }
+                },
+                "required": ["discord_user"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "get_user_notes",
             "description": "Reads what you've previously noted about a Discord user - their music taste, preferences, or other relevant things you've learned about them, persisted across sessions/restarts. No notes just means you haven't learned anything about them yet, not that something's wrong.",
             "parameters": {
@@ -1797,6 +1817,10 @@ async def _run_radio_tools(
             elif name == "get_voice_channel_members":
                 members = [m.display_name for m in session.vc.channel.members if not m.bot]
                 content = ("Currently in the voice channel: " + ", ".join(members)) if members else "Nobody is in the voice channel right now."
+            elif name == "mention_user":
+                query = str(args.get("discord_user") or "").strip()
+                member = _resolve_member(query)
+                content = member.mention if member else f"Couldn't find a Discord user matching {query!r} in this server."
             elif name == "get_user_notes":
                 query = str(args.get("discord_user") or "").strip()
                 member = _resolve_member(query)
