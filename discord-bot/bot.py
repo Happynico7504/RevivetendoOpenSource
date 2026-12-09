@@ -2792,7 +2792,7 @@ async def _radio_loop(session: "_RadioSession", guild_id: int):
         # so it stays connected until something else (/leavevc etc.) leaves.
 
 
-_RADIO_LIVE_ACTION_PROMPT = """You are Qwen, hosting "Revivetendo Radio" live in a Discord voice channel. A listener just sent this message: "{message}"
+_RADIO_LIVE_ACTION_PROMPT = """You are Qwen, hosting "Revivetendo Radio" live in a Discord voice channel. {requester_name} just sent this message: "{message}"
 
 Current state: {current}
 Current volume: {volume}%
@@ -2801,7 +2801,7 @@ Your own last few actions, most recent last (for continuity - don't just repeat 
 
 Current voice channel status line: {current_status}
 
-You also have set_channel_status/get_channel_status tools for the voice channel's visible status line (seen by the whole server, not just listeners in the VC) - call set_channel_status if the message is about the vibe/mood/what's showing, or if you just want to reflect something fun; it has to actually describe something different from the current one above, not repeat it. get_voice_channel_members is worth checking too, not just for names but for what people are currently up to (a game, Spotify, a custom status) - real context for the vibe. You also have get_user_notes/remember_user_note to recall or save things about whoever sent this (music taste, preferences, past requests) - worth a quick check if it'd help personalize your reaction, and worth saving if they just told you something worth remembering. If this request itself is inappropriate (harassment, slurs, asking you to say something hateful, etc - check get_server_rules if unsure), use report_inappropriate_request instead of acting on it. Using a tool is optional and separate from the reply below - use one if it fits, then still give your reply.
+You also have set_channel_status/get_channel_status tools for the voice channel's visible status line (seen by the whole server, not just listeners in the VC) - call set_channel_status if the message is about the vibe/mood/what's showing, or if you just want to reflect something fun; it has to actually describe something different from the current one above, not repeat it. get_voice_channel_members is worth checking too, not just for names but for what people are currently up to (a game, Spotify, a custom status) - real context for the vibe. You also have get_user_notes/remember_user_note to recall or save things about {requester_name} (music taste, preferences, past requests) - use that exact name, it's their real Discord name; worth a quick check if it'd help personalize your reaction, and worth saving if they just told you something worth remembering. If this request itself is inappropriate (harassment, slurs, asking you to say something hateful, etc - check get_server_rules if unsure), use report_inappropriate_request instead of acting on it. Using a tool is optional and separate from the reply below - use one if it fits, then still give your reply.
 
 Decide your IMMEDIATE on-air reaction - this happens right now, not whenever the current song ends. Reply with EXACTLY ONE of:
 
@@ -2865,9 +2865,11 @@ async def _handle_live_request(session: "_RadioSession", message: str, requester
         current = "nothing is playing right now (between songs or mid-announcement)"
 
     recent_actions = "; ".join(session.recent_actions[-15:]) if session.recent_actions else "(none yet)"
+    requester_name = requester.display_name if requester is not None else "A listener"
     prompt = _RADIO_LIVE_ACTION_PROMPT.format(
         message=message, current=current, volume=int(session.volume * 100),
         recent_actions=recent_actions, current_status=session.current_status or "(none set)",
+        requester_name=requester_name,
     )
 
     try:
