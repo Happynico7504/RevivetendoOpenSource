@@ -1725,7 +1725,7 @@ _RADIO_BASE_TOOLS = [
         "type": "function",
         "function": {
             "name": "lookup_pnid",
-            "description": "Resolves a Discord user (by name, display name as shown in chat, or mention) to their linked PNID (Pretendo Network/Wii U/3DS account), if they have one linked.",
+            "description": "Resolves a Discord user (by their REAL name/display name as it actually appears in the chat log or voice member list, or a mention - never a generic placeholder like \"listener\" or \"someone\", that will just fail to resolve) to their linked PNID (Pretendo Network/Wii U/3DS account), if they have one linked.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1750,7 +1750,7 @@ _RADIO_BASE_TOOLS = [
         "type": "function",
         "function": {
             "name": "mention_user",
-            "description": "Resolves a Discord user (by name, display name as shown in chat, or mention) to a real @mention token. To actually ping them, include the EXACT token this returns, verbatim, in the text you pass to send_channel_message - don't guess or type out '@name' yourself, that won't ping anyone, and a ping in your spoken TALK/REASON text won't do anything either since it can't be heard.",
+            "description": "Resolves a Discord user (by their REAL name/display name as it actually appears in the chat log or voice member list, or a mention - never a generic placeholder like \"listener\" or \"someone\", that will just fail to resolve) to a real @mention token. To actually ping them, include the EXACT token this returns, verbatim, in the text you pass to send_channel_message - don't guess or type out '@name' yourself, that won't ping anyone, and a ping in your spoken TALK/REASON text won't do anything either since it can't be heard.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1804,7 +1804,7 @@ _RADIO_BASE_TOOLS = [
                 "properties": {
                     "discord_user": {
                         "type": "string",
-                        "description": "The Discord username, display name (as shown in the chat log), or mention to look up",
+                        "description": "The REAL Discord username/display name exactly as it appears in the chat log or voice member list, or a mention - never a generic placeholder like \"listener\" or \"someone\", that will just fail to resolve and the note is lost",
                     }
                 },
                 "required": ["discord_user"],
@@ -1815,13 +1815,13 @@ _RADIO_BASE_TOOLS = [
         "type": "function",
         "function": {
             "name": "remember_user_note",
-            "description": "Saves a short note about a Discord user for later - music taste, a preference, something they asked for, or any other detail worth remembering next time they're around. Adds to what you already know about them (call get_user_notes first if you want to see the existing notes) rather than replacing it - keep each note short and factual, not a transcript.",
+            "description": "Saves a short note about a Discord user for later - music taste, a preference, something they asked for, or any other detail worth remembering next time they're around. Adds to what you already know about them (call get_user_notes first if you want to see the existing notes) rather than replacing it - keep each note short and factual, not a transcript. If you don't actually know who it's about (no real name/mention from the chat log or voice member list) just skip it - don't guess a placeholder name, it'll fail to resolve and the note is lost.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "discord_user": {
                         "type": "string",
-                        "description": "The Discord username, display name (as shown in the chat log), or mention this note is about",
+                        "description": "The REAL Discord username/display name exactly as it appears in the chat log or voice member list, or a mention - never a generic placeholder like \"listener\" or \"someone\"",
                     },
                     "note": {
                         "type": "string",
