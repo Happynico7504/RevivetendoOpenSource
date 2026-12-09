@@ -1665,6 +1665,20 @@ _RADIO_BASE_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "fetch_url",
+            "description": "Fetches a web page and returns its title and text content, truncated - use this to actually read a link someone shared in chat (an article, a page about a song/artist/game) instead of guessing what it's about from the URL alone. Only works on text/HTML pages, not images/video/binaries.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "The http(s) URL to fetch"},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "get_user_notes",
             "description": "Reads what you've previously noted about a Discord user - their music taste, preferences, or other relevant things you've learned about them, persisted across sessions/restarts. No notes just means you haven't learned anything about them yet, not that something's wrong.",
             "parameters": {
@@ -1891,6 +1905,13 @@ async def _run_radio_tools(
                     except discord.HTTPException as e:
                         content = f"Failed to send: {e}"
                         failed = True
+            elif name == "fetch_url":
+                url = str(args.get("url") or "").strip()
+                if not url:
+                    content = "No URL given."
+                    failed = True
+                else:
+                    content = await _fetch_url_text(url)
             elif name == "get_user_notes":
                 query = str(args.get("discord_user") or "").strip()
                 member = _resolve_member(query)
@@ -1991,6 +2012,38 @@ async def _chat_with_tools(
     return assistant_msg.get("content") or ""
 
 
+async def _fetch_url_text(url: str, limit: int = 2000) -> str:
+    """Fetches a URL and returns its page title + extracted text, truncated -
+    for reading a specific link someone shared (chat, embed), not general
+    scraping. Caps how much is downloaded/returned and only reads text/HTML."""
+    if not re.match(r"^https?://", url, re.IGNORECASE):
+        return "Only http/https URLs are supported."
+    try:
+        async with ClientSession() as session:
+            async with session.get(
+                url,
+                headers={"User-Agent": "Mozilla/5.0 (RevivetendoRadioBot)"},
+                timeout=aiohttp.ClientTimeout(total=10),
+                max_redirects=5,
+            ) as resp:
+                content_type = resp.headers.get("Content-Type", "")
+                if "text/html" not in content_type and "text/plain" not in content_type:
+                    return f"Can't read this - content type is {content_type or 'unknown'}, not a text/HTML page."
+                raw = await resp.content.read(1_000_000)  # cap how much we download
+    except asyncio.TimeoutError:
+        return "Fetching that link timed out."
+    except Exception as e:
+        return f"Couldn't fetch that link: {e}"
+
+    html = raw.decode("utf-8", errors="replace")
+    soup = BeautifulSoup(html, "html.parser")
+    for tag in soup(["script", "style"]):
+        tag.decompose()
+    title = soup.title.get_text(strip=True) if soup.title else ""
+    text = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))[:limit]
+    return f"{title}\n{text}" if title else (text or "(empty page)")
+
+
 async def _web_search_snippets(query: str, limit: int = 4) -> list[str]:
     """Scrapes DuckDuckGo's no-JS HTML results page - no search API/key is set up for this project."""
     async with ClientSession() as session:
@@ -2007,14 +2060,35 @@ async def _web_search_snippets(query: str, limit: int = 4) -> list[str]:
 
 
 async def _recent_chat_log(channel: discord.abc.Messageable, limit: int = 25) -> str:
+    """Builds the chat-log text the radio prompts see. Includes other bots'
+    messages (just never this bot's own, to avoid feeding it back its own
+    TALK/notify lines) tagged [user]/[bot] so the model knows which is
+    which, plus a textual description of any image attachments/embeds -
+    the model is text-only here, so it can't actually see pixels, but a
+    URL/title/description at least tells it something was shared."""
     lines = []
     try:
         async for msg in channel.history(limit=limit):
-            if msg.author.bot:
+            if msg.author.id == bot.user.id:
                 continue
             content = msg.clean_content.strip()
-            if content:
-                lines.append(f"{msg.author.display_name}: {content}")
+            extras = []
+            for att in msg.attachments:
+                if att.content_type and att.content_type.startswith("image/"):
+                    extras.append(f"[image: {att.url}]")
+                elif att.filename:
+                    extras.append(f"[attachment: {att.filename}]")
+            for emb in msg.embeds:
+                parts = [p for p in (emb.title, (emb.description or "")[:200]) if p]
+                if parts:
+                    extras.append(f"[embed: {' - '.join(parts)}]")
+                if emb.image and emb.image.url:
+                    extras.append(f"[image: {emb.image.url}]")
+            text = " ".join(([content] if content else []) + extras).strip()
+            if not text:
+                continue
+            kind = "bot" if msg.author.bot else "user"
+            lines.append(f"[{kind}] {msg.author.display_name}: {text}")
     except discord.HTTPException:
         pass
     lines.reverse()
