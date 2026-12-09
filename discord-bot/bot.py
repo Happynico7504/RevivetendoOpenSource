@@ -1622,7 +1622,7 @@ _RADIO_BASE_TOOLS = [
         "type": "function",
         "function": {
             "name": "mention_user",
-            "description": "Resolves a Discord user (by name, display name as shown in chat, or mention) to a real @mention token. To actually ping them, include the EXACT token this returns, verbatim, in your TALK/REASON/QUEUE text - don't guess or type out '@name' yourself, that won't ping anyone. The token gets dropped from what's read aloud by TTS (pings can't be spoken), so it only does anything in the text sent to the channel.",
+            "description": "Resolves a Discord user (by name, display name as shown in chat, or mention) to a real @mention token. To actually ping them, include the EXACT token this returns, verbatim, in the text you pass to send_channel_message - don't guess or type out '@name' yourself, that won't ping anyone, and a ping in your spoken TALK/REASON text won't do anything either since it can't be heard.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1632,6 +1632,23 @@ _RADIO_BASE_TOOLS = [
                     }
                 },
                 "required": ["discord_user"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "send_channel_message",
+            "description": "Posts a text message to the text channel - completely separate from what you say out loud (TALK/REASON/INTERJECT aren't echoed as text anymore). Use this when something should actually be visible/readable in text, not just heard: a real @mention (use mention_user to get the token first - a ping can't be heard), a link, or anything else worth having as a persistent, readable message.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {
+                        "type": "string",
+                        "description": "The message text to post, as-is (markdown/mentions are fine here, unlike in spoken text)",
+                    }
+                },
+                "required": ["text"],
             },
         },
     },
@@ -1821,6 +1838,18 @@ async def _run_radio_tools(
                 query = str(args.get("discord_user") or "").strip()
                 member = _resolve_member(query)
                 content = member.mention if member else f"Couldn't find a Discord user matching {query!r} in this server."
+            elif name == "send_channel_message":
+                text = str(args.get("text") or "").strip()[:1900]
+                if not text:
+                    content = "No message text given."
+                    failed = True
+                else:
+                    try:
+                        await session.text_channel.send(text)
+                        content = "Sent."
+                    except discord.HTTPException as e:
+                        content = f"Failed to send: {e}"
+                        failed = True
             elif name == "get_user_notes":
                 query = str(args.get("discord_user") or "").strip()
                 member = _resolve_member(query)
@@ -2130,17 +2159,10 @@ async def _set_voice_status(channel: discord.VoiceChannel, status: str | None, s
         print(f"[bot] radio: couldn't set voice channel status: {e}", flush=True)
 
 
-_MENTION_TOKEN_RE = re.compile(r"<@!?\d+>|<@&\d+>")
-
-
 async def _radio_say(session: "_RadioSession", mixer: "_GuildMixer", text: str):
-    if _MENTION_TOKEN_RE.search(text):
-        # It's already said out loud via TTS below - only worth a text
-        # message too if it actually pings someone (a ping can't be heard).
-        try:
-            await session.text_channel.send(f"🎙️ {text}")
-        except discord.HTTPException:
-            pass
+    # Spoken via TTS below, not echoed to the text channel - use the
+    # send_channel_message tool for anything that should also be posted
+    # (e.g. an actual @mention, which can't be heard).
     await _set_voice_status(session.vc.channel, f"🎙️ {text}"[:60], session)
 
     try:
@@ -2169,12 +2191,6 @@ async def _radio_interject(session: "_RadioSession", mixer: "_GuildMixer", text:
     style interjection. Deliberately doesn't touch session.current_source/
     skip_event/stop_event, so it can't collide with the song's own
     _play_and_wait loop running concurrently."""
-    if _MENTION_TOKEN_RE.search(text):
-        try:
-            await session.text_channel.send(f"🗞️ {text}")
-        except discord.HTTPException:
-            pass
-
     try:
         embed = discord.Embed(title="Radio interjection (AI host, over music)", color=0x5865F2, timestamp=_now())
         embed.add_field(name="Channel", value=session.vc.channel.mention)
