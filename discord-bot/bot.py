@@ -2067,8 +2067,15 @@ async def _chat_with_tools(
         content = prompt
     messages = [{"role": "user", "content": content}]
     assistant_msg: dict = {}
-    for _ in range(3):
-        assistant_msg = await _ollama_chat(messages, tools=tools, think=think, timeout=timeout, model=model, background=background)
+    rounds = 4
+    for i in range(rounds):
+        # Force a plain-text answer on the last round (no tools offered) -
+        # otherwise a model that keeps reaching for tools instead of ever
+        # finalizing its reply burns every round on tool calls and we end up
+        # returning its last empty tool-call message, which fails to parse
+        # as a valid action/reply and gets treated as a planner failure.
+        round_tools = tools if i < rounds - 1 else None
+        assistant_msg = await _ollama_chat(messages, tools=round_tools, think=think, timeout=timeout, model=model, background=background)
         tool_calls = assistant_msg.get("tool_calls")
         if not tool_calls:
             return assistant_msg.get("content") or ""
@@ -2249,6 +2256,8 @@ async def _decide_radio_action(
         parsed = _parse_radio_reply(reply)
 
     if parsed is None or parsed[0] == "search":
+        if break_reason == "the planner model's reply couldn't be parsed into a valid action":
+            print(f"[bot] radio: planner reply unparseable, raw text: {reply!r}", flush=True)
         return ("break", _RADIO_BREAK_SECONDS, break_reason)
 
     return parsed
