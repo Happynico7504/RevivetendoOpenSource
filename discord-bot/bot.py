@@ -1335,6 +1335,8 @@ _RADIO_PICK_PROMPT = """You are Qwen, the AI host of "Revivetendo Radio", a 24/7
 Songs you've already played or already queued up (don't repeat these): {history}
 {request_line}
 
+Your own last few actions, most recent last (for continuity - don't just repeat what you just did): {recent_actions}
+
 Background research notes (from web searches you've already run in the background; may be empty or stale - use loosely, don't just read them out): {research}
 
 Recent text chat in the channel (oldest first):
@@ -1438,9 +1440,18 @@ class _RadioSession:
         self.ducking: bool = False  # True while an interjection is talking over the current song
         self.task: asyncio.Task | None = None  # _radio_loop
         self.planner_task: asyncio.Task | None = None  # _radio_planner_loop
+        self.recent_actions: list[str] = []  # short log of what the AI host has actually done, newest last - see _record_action
 
     def request(self, message: str):
         self.pending_request = message
+
+    def record_action(self, text: str):
+        """Appends to the AI host's own short-term memory of what it just
+        did (song picks, talk/skip/seek/volume/break decisions) - fed back
+        into prompts so it has continuity instead of deciding each turn in
+        a vacuum. Keeps only the last 15."""
+        self.recent_actions.append(text)
+        self.recent_actions = self.recent_actions[-15:]
 
     def stop(self):
         self.stop_event.set()
@@ -1857,10 +1868,13 @@ async def _decide_radio_action(session: "_RadioSession", history: list[str], req
     this cycle), not announced as a break like a genuine Ollama outage is."""
     request_line = f'A listener asked for: "{request}"' if request else "No specific listener request right now - pick something fun."
     research = "; ".join(research_notes) if research_notes else "(none yet)"
+    recent_actions = "; ".join(session.recent_actions[-15:]) if session.recent_actions else "(none yet)"
     prompt = _RADIO_PICK_PROMPT.format(
         history=", ".join(history[-10:]) or "(none yet)", request_line=request_line, research=research, chat_log=chat_log,
+        recent_actions=recent_actions,
     )
 
+    break_reason = "the planner model's reply couldn't be parsed into a valid action"
     try:
         reply = await _chat_with_tools(prompt, _RADIO_PLANNER_TOOLS, session, think="off", timeout=_RADIO_BACKGROUND_TIMEOUT, model=RADIO_BACKGROUND_MODEL, background=True)
     except asyncio.TimeoutError:
@@ -1868,6 +1882,7 @@ async def _decide_radio_action(session: "_RadioSession", history: list[str], req
     except Exception as e:
         print(f"[bot] radio: Qwen unreachable, taking a break: {e}", flush=True)
         reply = ""
+        break_reason = f"the planner model was unreachable: {e}"
 
     parsed = _parse_radio_reply(reply)
 
@@ -1889,10 +1904,11 @@ async def _decide_radio_action(session: "_RadioSession", history: list[str], req
         except Exception as e:
             print(f"[bot] radio: Qwen unreachable after search, taking a break: {e}", flush=True)
             reply = ""
+            break_reason = f"the planner model was unreachable after a web search: {e}"
         parsed = _parse_radio_reply(reply)
 
     if parsed is None or parsed[0] == "search":
-        return ("break", _RADIO_BREAK_SECONDS)
+        return ("break", _RADIO_BREAK_SECONDS, break_reason)
 
     return parsed
 
@@ -2054,14 +2070,21 @@ async def _radio_interject(session: "_RadioSession", mixer: "_GuildMixer", text:
         os.remove(wav_path)
 
 
-async def _radio_break(session: "_RadioSession", mixer: "_GuildMixer", seconds: float):
-    """The local model is unreachable - announce it, go silent (no fallback
-    song) for `seconds`, then let the loop try Qwen again."""
-    minutes = max(1, round(seconds / 60))
-    await _radio_say(
-        session, mixer,
-        f"My DJ brain's taking a quick breather - back with more music in about {minutes} minute{'s' if minutes != 1 else ''}.",
-    )
+async def _radio_break(session: "_RadioSession", mixer: "_GuildMixer", seconds: float, reason: str = "(unknown)"):
+    """Something's actually wrong on the backend (model unreachable, an
+    unparseable reply) - this is an operational failure, not content for
+    listeners, so it's reported to the activity log for moderators with the
+    real reason, not announced out loud over TTS. Goes quiet (no fallback
+    song) for `seconds`, then lets the loop try the planner again."""
+    try:
+        embed = discord.Embed(title="⚠️ Radio AI host taking a break (planner failure)", color=0xED4245, timestamp=_now())
+        embed.add_field(name="Channel", value=session.vc.channel.mention)
+        embed.add_field(name="Reason", value=reason[:1024], inline=False)
+        embed.add_field(name="Break duration", value=f"{seconds:.0f}s", inline=False)
+        await _activity_log(embed)
+    except Exception as e:
+        print(f"[bot] radio: activity-log of break failed: {e}", flush=True)
+
     await _set_voice_status(session.vc.channel, "⏸️ On a short break", session)
 
     stop_wait = asyncio.ensure_future(session.stop_event.wait())
@@ -2092,7 +2115,7 @@ async def _action_to_queue_item(action) -> dict | None:
         return {"kind": "talk", "text": action[1]}
 
     if action[0] == "break":
-        return {"kind": "break", "seconds": action[1]}
+        return {"kind": "break", "seconds": action[1], "reason": action[2] if len(action) > 2 else "(unknown)"}
 
     _, song, reason = action
     try:
@@ -2121,6 +2144,8 @@ _RADIO_INTERJECT_PROMPT = """You are Qwen, hosting "Revivetendo Radio" live. A s
 
 Background research notes you can draw on: {research}
 
+Your own last few actions, most recent last (for continuity - don't just repeat what you just did): {recent_actions}
+
 Recent text chat in the channel (oldest first):
 {chat_log}
 
@@ -2142,7 +2167,8 @@ async def _maybe_interject(session: "_RadioSession", mixer: "_GuildMixer"):
         return
     chat_log = await _recent_chat_log(session.text_channel)
     research = "; ".join(session.research_notes) if session.research_notes else "(none yet)"
-    prompt = _RADIO_INTERJECT_PROMPT.format(research=research, chat_log=chat_log)
+    recent_actions = "; ".join(session.recent_actions[-15:]) if session.recent_actions else "(none yet)"
+    prompt = _RADIO_INTERJECT_PROMPT.format(research=research, chat_log=chat_log, recent_actions=recent_actions)
     try:
         reply = await _chat_with_tools(prompt, _RADIO_BASE_TOOLS, session, think="off", timeout=_RADIO_BACKGROUND_TIMEOUT, model=RADIO_BACKGROUND_MODEL, background=True)
     except asyncio.TimeoutError:
@@ -2253,16 +2279,19 @@ async def _radio_loop(session: "_RadioSession", guild_id: int):
 
             if item["kind"] == "talk":
                 await _radio_say(session, mixer, item["text"])
+                session.record_action(f"Talked: {item['text']}")
                 continue
 
             if item["kind"] == "break":
-                await _radio_break(session, mixer, item["seconds"])
+                await _radio_break(session, mixer, item["seconds"], item.get("reason", "(unknown)"))
+                session.record_action(f"Took a break ({item['seconds']:.0f}s) - {item.get('reason', '(unknown)')}")
                 continue
 
             info = item["info"]
             reason = item.get("reason", "")
             session.history.append(info["title"])
             session.history = session.history[-20:]
+            session.record_action(f"Played: {info['title']}" + (f" (reason: {reason})" if reason else ""))
 
             try:
                 await session.text_channel.send(
@@ -2305,6 +2334,8 @@ _RADIO_LIVE_ACTION_PROMPT = """You are Qwen, hosting "Revivetendo Radio" live in
 
 Current state: {current}
 Current volume: {volume}%
+
+Your own last few actions, most recent last (for continuity - don't just repeat what you just did): {recent_actions}
 
 You also have set_channel_status/get_channel_status tools for the voice channel's visible status line (seen by the whole server, not just listeners in the VC) - call set_channel_status if the message is about the vibe/mood/what's showing, or if you just want to reflect something fun; call get_channel_status first if you want to check before changing it. If this request itself is inappropriate (harassment, slurs, asking you to say something hateful, etc - check get_server_rules if unsure), use report_inappropriate_request instead of acting on it. Using a tool is optional and separate from the reply below - use one if it fits, then still give your reply.
 
@@ -2367,7 +2398,8 @@ async def _handle_live_request(session: "_RadioSession", message: str, requester
     else:
         current = "nothing is playing right now (between songs or mid-announcement)"
 
-    prompt = _RADIO_LIVE_ACTION_PROMPT.format(message=message, current=current, volume=int(session.volume * 100))
+    recent_actions = "; ".join(session.recent_actions[-15:]) if session.recent_actions else "(none yet)"
+    prompt = _RADIO_LIVE_ACTION_PROMPT.format(message=message, current=current, volume=int(session.volume * 100), recent_actions=recent_actions)
 
     try:
         reply = await _chat_with_tools(
@@ -2389,25 +2421,30 @@ async def _handle_live_request(session: "_RadioSession", message: str, requester
         if session.skip():
             await _radio_notify(session, f"⏭️ Skipping — {action[1] or 'got a request'}.")
         session.request(message)
+        session.record_action(f"Skipped (reason: {action[1] or 'listener request'})")
     elif kind == "seek":
         delta = action[1]
         if session.seek(delta):
             await _radio_notify(session, f"⏩ Jumping {'forward' if delta >= 0 else 'back'} {abs(int(delta))}s.")
+            session.record_action(f"Seeked {'forward' if delta >= 0 else 'back'} {abs(int(delta))}s")
         else:
             session.request(message)
     elif kind == "volume":
         pct = action[1]
         session.set_volume(pct)
         await _radio_notify(session, f"🔊 Volume set to {int(pct)}%.")
+        session.record_action(f"Set volume to {int(pct)}%")
     elif kind == "talk":
         mixer = _get_or_create_mixer(session.vc)
         if session.current_song_title is not None:
             await _radio_interject(session, mixer, action[1])  # talk over the song instead of stopping it
         else:
             await _radio_say(session, mixer, action[1])
+        session.record_action(f"Talked: {action[1]}")
     else:
         session.request(message)
         await _radio_notify(session, f"🎶 Got it — I'll take \"{message}\" into account next!")
+        session.record_action(f"Queued a note for later: {action[1]}")
 
 
 @bot.tree.command(guild=_guild, name="revivetendo_radio", description="Turn the AI-hosted radio on/off, or (while it's running) send it a song request")
