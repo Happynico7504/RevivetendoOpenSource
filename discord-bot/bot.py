@@ -858,6 +858,7 @@ def _get_or_create_mixer(vc: discord.VoiceClient) -> _GuildMixer:
 _active_voice_sessions: dict[int, asyncio.Event] = {}  # guild ID -> leave-requested event, for guilds /joinvc is currently active in
 _echo_enabled: dict[int, bool] = {}  # guild ID -> whether /joinvc should echo clips back; defaults to True (see _is_echo_enabled)
 _echo_toggle_events: dict[int, asyncio.Event] = {}  # guild ID -> set when /revivetendo_echo turns echo back on, to wake a paused joinvc session
+_radio_start_events: dict[int, asyncio.Event] = {}  # guild ID -> set by /revivetendo_radio to wake an active /joinvc session into radio mode
 
 
 def _is_echo_enabled(guild_id: int) -> bool:
@@ -1015,6 +1016,22 @@ async def _disconnect_when_empty(vc: "voice_recv.VoiceRecvClient", timeout: floa
             empty_since = None
 
 
+async def _race_with(ephemeral: list[asyncio.Future], persistent: list[asyncio.Future]) -> set[asyncio.Future]:
+    """Waits for whichever of `ephemeral`/`persistent` finishes first, then
+    cancels+drains any `ephemeral` task that lost (the `persistent` ones -
+    typically the whole session's empty-timeout/leave watchers - are left
+    running for the caller's next iteration). Returns the finished set."""
+    done, _pending = await asyncio.wait({*ephemeral, *persistent}, return_when=asyncio.FIRST_COMPLETED)
+    for t in ephemeral:
+        if t not in done:
+            t.cancel()
+            try:
+                await t
+            except (asyncio.CancelledError, Exception):
+                pass
+    return done
+
+
 async def _record_and_playback_once(vc: "voice_recv.VoiceRecvClient", interaction: discord.Interaction):
     """One listen-record-playback cycle. Waits indefinitely for a speaker; joinvc's
     loop cancels this (between cycles it's safe to cancel) to stop the whole session."""
@@ -1048,10 +1065,8 @@ async def joinvc(interaction: discord.Interaction):
 
     guild_id = interaction.guild_id
     if guild_id in _active_voice_sessions:
+        # Covers Revivetendo Radio too - it only ever runs inside this same session.
         await interaction.response.send_message("🎙️ Already active in a voice channel in this server — use `/leavevc` first.", ephemeral=True)
-        return
-    if guild_id in _radio_sessions:
-        await interaction.response.send_message("📻 Revivetendo Radio is running in this server — use `/revivetendo_radio off` first.", ephemeral=True)
         return
 
     channel = member.voice.channel
@@ -1088,8 +1103,28 @@ async def joinvc(interaction: discord.Interaction):
         try:
             empty_task = asyncio.ensure_future(_disconnect_when_empty(vc, EMPTY_CHANNEL_TIMEOUT_SECONDS))
             leave_task = asyncio.ensure_future(leave_event.wait())
+            radio_start_event = _radio_start_events.setdefault(guild_id, asyncio.Event())
+            radio_start_event.clear()
             stop_reason = "leave"
             while True:
+                radio_session = _radio_sessions.get(guild_id)
+                if radio_session is not None:
+                    # Revivetendo Radio runs inside this same session, so it's torn
+                    # down automatically the moment this loop ends for any reason.
+                    done = await _race_with([], [radio_session.task, empty_task, leave_task])
+                    if radio_session.task in done:
+                        exc = radio_session.task.exception()
+                        if exc:
+                            print(f"[joinvc] radio task ended with an error: {exc}", flush=True)
+                        continue  # radio ended on its own (state:off) - back to normal joinvc behavior
+                    radio_session.stop()
+                    try:
+                        await radio_session.task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                    stop_reason = "empty" if empty_task in done else "leave"
+                    break
+
                 if not _is_echo_enabled(guild_id):
                     # Echo is toggled off — stay connected but idle until it's turned back
                     # on, or the session ends. Wait on the toggle event rather than
@@ -1097,33 +1132,31 @@ async def joinvc(interaction: discord.Interaction):
                     toggle_event = _echo_toggle_events.setdefault(guild_id, asyncio.Event())
                     toggle_event.clear()
                     idle_task = asyncio.ensure_future(toggle_event.wait())
-                    done, _pending = await asyncio.wait({idle_task, empty_task, leave_task}, return_when=asyncio.FIRST_COMPLETED)
+                    radio_wait_task = asyncio.ensure_future(radio_start_event.wait())
+                    done = await _race_with([idle_task, radio_wait_task], [empty_task, leave_task])
 
                     if idle_task in done:
                         continue  # echo was re-enabled - go back to listening for speakers
+                    if radio_start_event.is_set():
+                        radio_start_event.clear()
+                        continue  # radio turned on - pick it up next iteration
 
-                    idle_task.cancel()
-                    try:
-                        await idle_task
-                    except (asyncio.CancelledError, Exception):
-                        pass
                     stop_reason = "empty" if empty_task in done else "leave"
                     break
 
                 record_task = asyncio.ensure_future(_record_and_playback_once(vc, interaction))
-                done, _pending = await asyncio.wait({record_task, empty_task, leave_task}, return_when=asyncio.FIRST_COMPLETED)
+                radio_wait_task = asyncio.ensure_future(radio_start_event.wait())
+                done = await _race_with([record_task, radio_wait_task], [empty_task, leave_task])
 
                 if record_task in done:
                     exc = record_task.exception()
                     if exc:
                         raise exc
                     continue  # played a clip - go listen for the next speaker
+                if radio_start_event.is_set():
+                    radio_start_event.clear()
+                    continue  # radio turned on - pick it up next iteration
 
-                record_task.cancel()
-                try:
-                    await record_task
-                except (asyncio.CancelledError, Exception):
-                    pass
                 stop_reason = "empty" if empty_task in done else "leave"
                 break
 
@@ -1140,6 +1173,7 @@ async def joinvc(interaction: discord.Interaction):
     finally:
         _active_voice_sessions.pop(guild_id, None)
         _echo_toggle_events.pop(guild_id, None)
+        _radio_start_events.pop(guild_id, None)
 
 
 @bot.tree.command(guild=_guild, name="revivetendo_echo", description="Turn /joinvc's voice-repeating (echo) feature on or off for this server")
@@ -1171,11 +1205,9 @@ async def leavevc(interaction: discord.Interaction):
         await interaction.response.send_message("👋 Leaving now.")
         return
 
-    radio_session = _radio_sessions.get(guild_id)
-    if radio_session is not None:
-        radio_session.stop()
-        await interaction.response.send_message("👋 Leaving now.")
-        return
+    # Revivetendo Radio only ever runs inside an active /joinvc session (see
+    # joinvc's loop), so the leave_event.set() above already covers it - stopping
+    # the radio and disconnecting happen there once that session notices.
 
     vc = interaction.guild.voice_client if interaction.guild else None
     if vc is not None:
@@ -1743,6 +1775,10 @@ def _parse_radio_reply(reply: str):
     song = m.group(1).strip().splitlines()[0].strip()
     rm = re.search(r"^REASON:\s*(.+)", reply, re.IGNORECASE | re.MULTILINE)
     reason = rm.group(1).strip().splitlines()[0].strip() if rm else ""
+    if reason.startswith("<") and reason.endswith(">"):
+        # The model echoed the prompt's own placeholder instead of filling it in -
+        # a weak-model failure mode (seen on the smaller background model) - treat as no reason.
+        reason = ""
     return ("song", song, reason)
 
 
@@ -2145,7 +2181,6 @@ async def _radio_loop(session: "_RadioSession", guild_id: int):
             try:
                 await session.text_channel.send(
                     f"▶️ Now playing **{info['title']}**"
-                    + (f" — _{reason}_" if reason else "")
                     + (f"\n{info['webpage_url']}" if info["webpage_url"] else "")
                 )
             except discord.HTTPException:
@@ -2161,6 +2196,11 @@ async def _radio_loop(session: "_RadioSession", guild_id: int):
             except Exception as e:
                 print(f"[bot] radio: activity-log of song play failed: {e}", flush=True)
 
+            # The AI's pick reason isn't posted as text - it says it out loud instead,
+            # like a real DJ introducing the track, rather than printing a "why" caption.
+            if reason:
+                await _radio_say(session, mixer, reason)
+
             await _play_song(session, mixer, info)
     finally:
         session.planner_task.cancel()
@@ -2170,10 +2210,9 @@ async def _radio_loop(session: "_RadioSession", guild_id: int):
             pass
         _radio_sessions.pop(guild_id, None)
         await _set_voice_status(session.vc.channel, None, session)
-        try:
-            await session.vc.disconnect()
-        except Exception:
-            pass
+        # Stopping the radio no longer drops the voice connection - the bot
+        # joined on its own account (not for this radio session specifically),
+        # so it stays connected until something else (/leavevc etc.) leaves.
 
 
 _RADIO_LIVE_ACTION_PROMPT = """You are Qwen, hosting "Revivetendo Radio" live in a Discord voice channel. A listener just sent this message: "{message}"
@@ -2329,28 +2368,25 @@ async def revivetendo_radio(
             await interaction.response.send_message("📻 Radio's already on in this server.", ephemeral=True)
         return
 
-    member = interaction.user
-    if not isinstance(member, discord.Member) or member.voice is None or member.voice.channel is None:
-        await interaction.response.send_message("❌ You need to be in a voice channel first.", ephemeral=True)
+    if guild_id not in _active_voice_sessions:
+        await interaction.response.send_message(
+            "❌ The bot isn't connected to a voice channel here yet — join it with `/joinvc` first, then run this again.",
+            ephemeral=True,
+        )
         return
 
-    if guild_id in _active_voice_sessions:
-        await interaction.response.send_message("🎙️ `/joinvc` is active in a voice channel here — use `/leavevc` first.", ephemeral=True)
+    vc = interaction.guild.voice_client
+    if vc is None:
+        await interaction.response.send_message("❌ Lost the voice connection — try `/joinvc` again.", ephemeral=True)
         return
 
-    channel = member.voice.channel
+    channel = vc.channel
     await interaction.response.send_message(
         f"📻 Starting **Revivetendo Radio** in **{channel.name}** — an AI host picking songs from YouTube, with "
         f"a chance to jump on the mic to talk. Use `/revivetendo_radio state:off` to stop, or `/revivetendo_radio message:<...>` "
         f"any time to send it a request."
         + (f"\n🎶 First request: \"{message}\"" if message else "")
     )
-
-    try:
-        vc = interaction.guild.voice_client or await channel.connect()
-    except Exception as e:
-        await interaction.followup.send(f"❌ Couldn't join the voice channel: {e}")
-        return
 
     await _set_voice_status(channel, "📻 Revivetendo Radio — starting...")
 
@@ -2359,6 +2395,7 @@ async def revivetendo_radio(
         session.request(message)
     _radio_sessions[guild_id] = session
     session.task = asyncio.ensure_future(_radio_loop(session, guild_id))
+    _radio_start_events.setdefault(guild_id, asyncio.Event()).set()
 
 
 @bot.tree.command(guild=_guild, name="whois", description="Look up the linked PNID for a Discord user")
