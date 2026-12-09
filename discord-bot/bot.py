@@ -1328,6 +1328,8 @@ REASON: <one short, fun sentence about why you picked it>
 TALK: <something to say out loud on air right now instead of playing a song - react to the chat above, read a message out, make an announcement, or gently moderate - 1-3 sentences, spoken style>
 
 Default to SONG. Only pick TALK when there's something genuinely worth saying (a real request to react to, actual moderation, a fun observation) - if nothing comes to mind, just play music instead of talking for the sake of it.
+
+Vary your REASON/TALK wording every time - don't reuse the same sentence (or near-identical one) you've used for a previous pick or request, even for a similar song or situation.
 """
 
 _RADIO_PICK_WITH_RESULTS_PROMPT = """Here's what a web search for "{query}" turned up:
@@ -2097,6 +2099,8 @@ Most of the time there's nothing worth interrupting the music for - silence is t
 
 INTERJECT: <1 short sentence, spoken style - a quick update/shoutout/news flash>
 SKIP: nothing worth saying right now
+
+If you do interject, don't reuse a sentence (or near-identical one) you've said before - make it specific to what's actually happening right now.
 """
 
 
@@ -2284,6 +2288,8 @@ TALK: <1-2 sentences, spoken style>    (react out loud without changing playback
 QUEUE: <short note>                    (do nothing right now - just take this into account when picking the next song)
 
 Pick whichever best fits the message. When unsure, prefer QUEUE.
+
+Don't fall back on the same canned phrase you've used for other requests - react to what THIS specific message actually says (quote or paraphrase it), even when the action you end up picking is the same one as last time.
 """
 
 
