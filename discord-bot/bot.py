@@ -1428,7 +1428,7 @@ Reply with EXACTLY ONE of these three formats and nothing else:
 
 SEARCH: <a web search query - only if you want background info (trending songs, artist facts, a topic someone mentioned) before deciding>
 
-SONG: <artist or band> - <song title>
+SONG: <artist or band> - <song title> OR a direct YouTube link (youtube.com/watch?v=..., youtu.be/..., music.youtube.com/...) - use the link directly, don't rewrite it into a title, if a listener requested one, pasted/shared one in the chat above, or you found one from a search
 REASON: <one short, fun sentence about why you picked it - plain speech only, no emoji/markdown, it gets read aloud by TTS>
 
 TALK: <something to say out loud on air right now instead of playing a song - react to the chat above, read a message out, make an announcement, or gently moderate - 1-3 sentences, spoken style, plain speech only, no emoji/markdown, it gets read aloud by TTS>
@@ -1446,7 +1446,7 @@ Recent text chat in the channel (oldest first):
 
 Now reply with EXACTLY ONE of these two formats and nothing else:
 
-SONG: <artist or band> - <song title>
+SONG: <artist or band> - <song title> OR a direct YouTube link
 REASON: <one short, fun sentence about why you picked it - plain speech only, no emoji/markdown, it gets read aloud by TTS>
 
 TALK: <something to say out loud on air right now instead - 1-3 sentences, spoken style, plain speech only, no emoji/markdown, it gets read aloud by TTS>
@@ -2262,9 +2262,19 @@ async def _play_and_wait(session: "_RadioSession", mixer: "_GuildMixer", source:
     return result
 
 
+_YOUTUBE_URL_RE = re.compile(
+    r"^https?://(www\.|music\.|m\.)?(youtube\.com/(watch\?.*v=|shorts/|live/)|youtu\.be/)",
+    re.IGNORECASE,
+)
+
+
 def _extract_youtube_audio(query: str) -> dict:
+    # A real YouTube link resolves directly instead of going through
+    # ytsearch1, which would otherwise treat the URL itself as a search
+    # string and could return something unrelated entirely.
+    target = query if _YOUTUBE_URL_RE.match(query.strip()) else f"ytsearch1:{query}"
     with yt_dlp.YoutubeDL(_YTDL_OPTS) as ytdl:
-        info = ytdl.extract_info(f"ytsearch1:{query}", download=False)
+        info = ytdl.extract_info(target, download=False)
     if "entries" in info:
         entries = [e for e in (info.get("entries") or []) if e]
         if not entries:
