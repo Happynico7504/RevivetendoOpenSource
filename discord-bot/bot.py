@@ -1243,7 +1243,8 @@ AI_GATEWAY_URL = os.environ.get("AI_GATEWAY_URL", "http://127.0.0.1:11500")  # a
 # thinking entirely (fastest, least reliable) or "medium"/"high" for more
 # deliberate (slower) picks. Ignored harmlessly by non-thinking models.
 RADIO_MODEL = os.environ.get("REVIVETENDO_RADIO_MODEL", "qwen3:1.7b")
-RADIO_BACKGROUND_MODEL = os.environ.get("REVIVETENDO_RADIO_BACKGROUND_MODEL", "qwen3:0.6b")  # smaller/faster - nobody's waiting on these, but they shouldn't hog the box either
+RADIO_FOREGROUND_MODEL = os.environ.get("REVIVETENDO_RADIO_FOREGROUND_MODEL", "remote:anthropic:claude-haiku-4-5-20251001")  # live/interactive requests - via the ai-backend gateway's remote routing
+RADIO_BACKGROUND_MODEL = os.environ.get("REVIVETENDO_RADIO_BACKGROUND_MODEL", "qwen3:0.6b")  # smaller/faster, local - nobody's waiting on these, but they shouldn't hog the box either
 RADIO_THINK = os.environ.get("REVIVETENDO_RADIO_THINK", "low")
 _RADIO_BACKGROUND_TIMEOUT = 900.0  # planner/interjection-check calls aren't blocking anyone's wait, so they get more slack
 _RADIO_FOREGROUND_TIMEOUT = 300.0  # live listener requests - someone's actively waiting on this reply
@@ -1804,7 +1805,7 @@ async def _decide_radio_action(session: "_RadioSession", history: list[str], req
     )
 
     try:
-        reply = await _chat_with_tools(prompt, _RADIO_PLANNER_TOOLS, session, think="low", timeout=_RADIO_BACKGROUND_TIMEOUT, model=RADIO_BACKGROUND_MODEL)
+        reply = await _chat_with_tools(prompt, _RADIO_PLANNER_TOOLS, session, think="off", timeout=_RADIO_BACKGROUND_TIMEOUT, model=RADIO_BACKGROUND_MODEL)
     except asyncio.TimeoutError:
         return None
     except Exception as e:
@@ -1824,7 +1825,7 @@ async def _decide_radio_action(session: "_RadioSession", history: list[str], req
         try:
             reply = await _chat_with_tools(
                 _RADIO_PICK_WITH_RESULTS_PROMPT.format(query=query, results=results_text, chat_log=chat_log),
-                _RADIO_PLANNER_TOOLS, session, think="low", timeout=_RADIO_BACKGROUND_TIMEOUT, model=RADIO_BACKGROUND_MODEL,
+                _RADIO_PLANNER_TOOLS, session, think="off", timeout=_RADIO_BACKGROUND_TIMEOUT, model=RADIO_BACKGROUND_MODEL,
             )
         except asyncio.TimeoutError:
             return None
@@ -2079,7 +2080,7 @@ async def _maybe_interject(session: "_RadioSession", mixer: "_GuildMixer"):
     research = "; ".join(session.research_notes) if session.research_notes else "(none yet)"
     prompt = _RADIO_INTERJECT_PROMPT.format(research=research, chat_log=chat_log)
     try:
-        reply = await _chat_with_tools(prompt, _RADIO_BASE_TOOLS, session, think="low", timeout=_RADIO_BACKGROUND_TIMEOUT, model=RADIO_BACKGROUND_MODEL)
+        reply = await _chat_with_tools(prompt, _RADIO_BASE_TOOLS, session, think="off", timeout=_RADIO_BACKGROUND_TIMEOUT, model=RADIO_BACKGROUND_MODEL)
     except asyncio.TimeoutError:
         return
     except Exception as e:
@@ -2294,7 +2295,7 @@ async def _handle_live_request(session: "_RadioSession", message: str, requester
 
     try:
         reply = await _chat_with_tools(
-            prompt, _RADIO_LIVE_TOOLS, session, think="off", timeout=_RADIO_FOREGROUND_TIMEOUT,
+            prompt, _RADIO_LIVE_TOOLS, session, think="off", timeout=_RADIO_FOREGROUND_TIMEOUT, model=RADIO_FOREGROUND_MODEL,
             requester=requester, request_message=message,
         )
     except Exception as e:
