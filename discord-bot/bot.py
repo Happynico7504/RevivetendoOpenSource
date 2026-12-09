@@ -915,13 +915,13 @@ def _get_or_create_mixer(vc: discord.VoiceClient) -> _GuildMixer:
 # ──────────────────────────────────────────────
 
 _active_voice_sessions: dict[int, asyncio.Event] = {}  # guild ID -> leave-requested event, for guilds /joinvc is currently active in
-_echo_enabled: dict[int, bool] = {}  # guild ID -> whether /joinvc should echo clips back; defaults to True (see _is_echo_enabled)
+_echo_enabled: dict[int, bool] = {}  # guild ID -> whether /joinvc should echo clips back; defaults to False (see _is_echo_enabled)
 _echo_toggle_events: dict[int, asyncio.Event] = {}  # guild ID -> set when /revivetendo_echo turns echo back on, to wake a paused joinvc session
 _radio_start_events: dict[int, asyncio.Event] = {}  # guild ID -> set by /revivetendo_radio to wake an active /joinvc session into radio mode
 
 
 def _is_echo_enabled(guild_id: int) -> bool:
-    return _echo_enabled.get(guild_id, True)
+    return _echo_enabled.get(guild_id, False)
 
 
 class _VoiceRecordSession:
@@ -1096,8 +1096,15 @@ async def _record_and_playback_once(vc: "voice_recv.VoiceRecvClient", interactio
     loop cancels this (between cycles it's safe to cancel) to stop the whole session."""
     session = _VoiceRecordSession(bot.loop, vc)
     vc.listen(voice_recv.BasicSink(session.on_audio, decode=False))
-    result = await session.run()
-    vc.stop_listening()
+    try:
+        result = await session.run()
+    finally:
+        # Must run even if this task gets cancelled (e.g. radio starting
+        # while this is waiting for a speaker) - otherwise the sink stays
+        # registered and the next vc.listen() call raises "Already
+        # receiving audio.", which used to propagate uncaught and force an
+        # unwanted disconnect.
+        vc.stop_listening()
 
     if result is None:
         return
