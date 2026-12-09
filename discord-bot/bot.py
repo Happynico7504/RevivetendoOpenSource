@@ -2268,8 +2268,21 @@ async def _recent_chat_log(channel: discord.abc.Messageable, limit: int = 25) ->
             text = " ".join(([content] if content else []) + extras).strip()
             if not text:
                 continue
+            reply_tag = ""
+            if msg.reference is not None:
+                ref = msg.reference.resolved
+                if ref is None:
+                    try:
+                        ref = await channel.fetch_message(msg.reference.message_id)
+                    except (discord.NotFound, discord.HTTPException):
+                        ref = None
+                if isinstance(ref, discord.Message):
+                    ref_text = ref.clean_content.strip().replace("\n", " ")[:80] or "(no text)"
+                    reply_tag = f" (replying to {ref.author.display_name}: {ref_text})"
+                else:
+                    reply_tag = " (replying to a deleted/unknown message)"
             kind = "bot" if msg.author.bot else "user"
-            lines.append(f"[{kind}] {msg.author.display_name}: {text}")
+            lines.append(f"[{kind}] {msg.author.display_name}{reply_tag}: {text}")
     except discord.HTTPException:
         pass
     lines.reverse()
