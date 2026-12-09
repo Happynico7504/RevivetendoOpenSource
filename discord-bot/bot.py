@@ -1244,7 +1244,7 @@ AI_GATEWAY_URL = os.environ.get("AI_GATEWAY_URL", "http://127.0.0.1:11500")  # a
 # deliberate (slower) picks. Ignored harmlessly by non-thinking models.
 RADIO_MODEL = os.environ.get("REVIVETENDO_RADIO_MODEL", "qwen3:1.7b")
 RADIO_FOREGROUND_MODEL = os.environ.get("REVIVETENDO_RADIO_FOREGROUND_MODEL", "remote:anthropic:claude-haiku-4-5-20251001")  # live/interactive requests - via the ai-backend gateway's remote routing
-RADIO_BACKGROUND_MODEL = os.environ.get("REVIVETENDO_RADIO_BACKGROUND_MODEL", "qwen3:0.6b")  # smaller/faster, local - nobody's waiting on these, but they shouldn't hog the box either
+RADIO_BACKGROUND_MODEL = os.environ.get("REVIVETENDO_RADIO_BACKGROUND_MODEL", RADIO_FOREGROUND_MODEL)  # same remote Haiku by default - the local small model was still too slow
 RADIO_THINK = os.environ.get("REVIVETENDO_RADIO_THINK", "low")
 _RADIO_BACKGROUND_TIMEOUT = 900.0  # planner/interjection-check calls aren't blocking anyone's wait, so they get more slack
 _RADIO_FOREGROUND_TIMEOUT = 300.0  # live listener requests - someone's actively waiting on this reply
