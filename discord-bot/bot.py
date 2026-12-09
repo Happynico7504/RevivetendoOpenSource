@@ -1750,6 +1750,20 @@ _RADIO_BASE_TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Runs a web search and returns a few short result snippets - use this for background info (trending songs, artist facts, a topic someone mentioned) you don't already know. This is the only way to search; there is no other search tool.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "The search query"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
 ]
 
 _RADIO_REPORT_REQUEST_TOOL = {
@@ -2005,6 +2019,14 @@ async def _run_radio_tools(
                     except Exception as e:
                         content = f"Failed to report: {e}"
                         failed = True
+            elif name == "web_search":
+                query = str(args.get("query") or "").strip()
+                if not query:
+                    content = "No search query given."
+                    failed = True
+                else:
+                    snippets = await _web_search_snippets(query)
+                    content = "\n".join(f"- {s}" for s in snippets) if snippets else "No results."
             else:
                 content = f"Unknown tool {name!r}."
                 failed = True
