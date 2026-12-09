@@ -1371,6 +1371,8 @@ Songs you've already played or already queued up (don't repeat these): {history}
 
 Your own last few actions, most recent last (for continuity - don't just repeat what you just did): {recent_actions}
 
+Current voice channel status line: {current_status}
+
 Background research notes (from web searches you've already run in the background; may be empty or stale - use loosely, don't just read them out): {research}
 
 Recent text chat in the channel (oldest first):
@@ -1564,13 +1566,13 @@ _RADIO_BASE_TOOLS = [
         "type": "function",
         "function": {
             "name": "set_channel_status",
-            "description": "Sets the Discord voice channel's status line - short text visible to everyone in the server, even people not in the voice channel. Use it to reflect the vibe, what's playing, or something you want to announce. It's a label, not a transcript: keep it to just a few words, and never copy/paste what you're saying out loud (TALK/interjection text) into it - summarize the gist instead, or just describe the vibe.",
+            "description": "Sets the Discord voice channel's status line - short text visible to everyone in the server, even people not in the voice channel. Describes the CURRENT activity in the voice channel right now (what's playing, the vibe, what's going on) - not an announcement or a transcript of what you're saying. Check the current status (given to you above, or via get_channel_status) before setting a new one, so you're not just repeating it.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "status": {
                         "type": "string",
-                        "description": "A HARD MAXIMUM of 50 characters - it gets cut off mid-word past that, so count before answering. A few words only. May include at most one literal emoji character (an actual unicode emoji like 🎙️, never a Discord shortcode like ':microphone2:' - that shows up as literal colons and text outside Discord's own chat rendering). Don't reuse the same status, or near-identical wording, you've set before - make it specific to right now.",
+                        "description": "A HARD MAXIMUM of 30 characters, no exceptions - it gets cut off mid-word past that, so count before answering. A few words only, describing the current activity. May include at most one literal emoji character (an actual unicode emoji like 🎙️, NEVER a Discord shortcode like ':microphone2:' - that shows up as literal colons and text outside Discord's own chat rendering, and is stripped if you use one). Don't reuse the current status, or near-identical wording - it has to actually change.",
                     }
                 },
                 "required": ["status"],
@@ -1814,7 +1816,9 @@ async def _run_radio_tools(
         failed = False
         try:
             if name == "set_channel_status":
-                status = str(args.get("status") or "")[:50]  # hard cap - the model has blown past its own guideline before
+                status = str(args.get("status") or "")
+                status = re.sub(r":\w+:", "", status)  # Discord emoji shortcode - renders as literal colons/text outside Discord's own chat UI
+                status = re.sub(r"\s+", " ", status).strip()[:30]  # hard cap - the model has blown past its own guideline before
                 await _set_voice_status(session.vc.channel, status or None, session)
                 content = f"Status set to: {status!r}" if status else "Status cleared."
             elif name == "get_channel_status":
@@ -2019,7 +2023,7 @@ async def _decide_radio_action(session: "_RadioSession", history: list[str], req
     recent_actions = "; ".join(session.recent_actions[-15:]) if session.recent_actions else "(none yet)"
     prompt = _RADIO_PICK_PROMPT.format(
         history=", ".join(history[-10:]) or "(none yet)", request_line=request_line, research=research, chat_log=chat_log,
-        recent_actions=recent_actions,
+        recent_actions=recent_actions, current_status=session.current_status or "(none set)",
     )
 
     break_reason = "the planner model's reply couldn't be parsed into a valid action"
@@ -2288,6 +2292,8 @@ Background research notes you can draw on: {research}
 
 Your own last few actions, most recent last (for continuity - don't just repeat what you just did): {recent_actions}
 
+Current voice channel status line: {current_status}
+
 Recent text chat in the channel (oldest first):
 {chat_log}
 
@@ -2310,7 +2316,9 @@ async def _maybe_interject(session: "_RadioSession", mixer: "_GuildMixer"):
     chat_log = await _recent_chat_log(session.text_channel)
     research = "; ".join(session.research_notes) if session.research_notes else "(none yet)"
     recent_actions = "; ".join(session.recent_actions[-15:]) if session.recent_actions else "(none yet)"
-    prompt = _RADIO_INTERJECT_PROMPT.format(research=research, chat_log=chat_log, recent_actions=recent_actions)
+    prompt = _RADIO_INTERJECT_PROMPT.format(
+        research=research, chat_log=chat_log, recent_actions=recent_actions, current_status=session.current_status or "(none set)",
+    )
     try:
         reply = await _chat_with_tools(prompt, _RADIO_BASE_TOOLS, session, think="off", timeout=_RADIO_BACKGROUND_TIMEOUT, model=RADIO_BACKGROUND_MODEL, background=True)
     except asyncio.TimeoutError:
@@ -2479,7 +2487,9 @@ Current volume: {volume}%
 
 Your own last few actions, most recent last (for continuity - don't just repeat what you just did): {recent_actions}
 
-You also have set_channel_status/get_channel_status tools for the voice channel's visible status line (seen by the whole server, not just listeners in the VC) - call set_channel_status if the message is about the vibe/mood/what's showing, or if you just want to reflect something fun; call get_channel_status first if you want to check before changing it. You also have get_user_notes/remember_user_note to recall or save things about whoever sent this (music taste, preferences, past requests) - worth a quick check if it'd help personalize your reaction, and worth saving if they just told you something worth remembering. If this request itself is inappropriate (harassment, slurs, asking you to say something hateful, etc - check get_server_rules if unsure), use report_inappropriate_request instead of acting on it. Using a tool is optional and separate from the reply below - use one if it fits, then still give your reply.
+Current voice channel status line: {current_status}
+
+You also have set_channel_status/get_channel_status tools for the voice channel's visible status line (seen by the whole server, not just listeners in the VC) - call set_channel_status if the message is about the vibe/mood/what's showing, or if you just want to reflect something fun; it has to actually describe something different from the current one above, not repeat it. You also have get_user_notes/remember_user_note to recall or save things about whoever sent this (music taste, preferences, past requests) - worth a quick check if it'd help personalize your reaction, and worth saving if they just told you something worth remembering. If this request itself is inappropriate (harassment, slurs, asking you to say something hateful, etc - check get_server_rules if unsure), use report_inappropriate_request instead of acting on it. Using a tool is optional and separate from the reply below - use one if it fits, then still give your reply.
 
 Decide your IMMEDIATE on-air reaction - this happens right now, not whenever the current song ends. Reply with EXACTLY ONE of:
 
@@ -2541,7 +2551,10 @@ async def _handle_live_request(session: "_RadioSession", message: str, requester
         current = "nothing is playing right now (between songs or mid-announcement)"
 
     recent_actions = "; ".join(session.recent_actions[-15:]) if session.recent_actions else "(none yet)"
-    prompt = _RADIO_LIVE_ACTION_PROMPT.format(message=message, current=current, volume=int(session.volume * 100), recent_actions=recent_actions)
+    prompt = _RADIO_LIVE_ACTION_PROMPT.format(
+        message=message, current=current, volume=int(session.volume * 100),
+        recent_actions=recent_actions, current_status=session.current_status or "(none set)",
+    )
 
     try:
         reply = await _chat_with_tools(
