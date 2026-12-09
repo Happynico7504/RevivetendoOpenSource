@@ -1383,7 +1383,7 @@ Current voice channel status line: {current_status}
 
 Background research notes (from web searches you've already run in the background; may be empty or stale - use loosely, don't just read them out): {research}
 
-Recent text chat in the channel (oldest first):
+Recent text chat in the channel (oldest first) - any [image: ...] tags below may also be attached directly for you to actually look at, not just the URL:
 {chat_log}
 
 You're also this channel's moderator while you're hosting: if that chat looks toxic, hateful, or breaks basic decency, you may grab the mic (TALK) to call it out briefly and kindly, and/or use the report_user_message tool to send it to the moderators (use get_server_rules first if you're unsure it actually breaks a rule). Otherwise ignore moderation entirely - most of the time you're just a fun DJ/talk-show host, not a cop, and it's fine to go a while without talking or reporting anything if the chat's fine. You also have set_channel_status/get_channel_status tools for the voice channel's visible status line, and get_user_notes/remember_user_note to recall or save what you know about specific people (music taste, preferences) from the chat log or voice channel - using any of these is optional and separate from your SEARCH/SONG/TALK reply below.
@@ -1995,12 +1995,19 @@ async def _run_radio_tools(
 async def _chat_with_tools(
     prompt: str, tools: list[dict], session: "_RadioSession",
     think: str | None = RADIO_THINK, timeout: float = 120.0, model: str = RADIO_MODEL,
-    background: bool = False, **tool_ctx,
+    background: bool = False, images: list[str] | None = None, **tool_ctx,
 ) -> str:
     """Runs prompt through Ollama, executing any tool calls (status/rules/
     reports) and re-asking, up to 3 rounds, then returns the final text
-    content."""
-    messages = [{"role": "user", "content": prompt}]
+    content. images, if given, rides along as vision input (OpenAI-style
+    image_url content blocks) - only does anything for a model that
+    actually supports vision (the configured remote Haiku model does;
+    local Ollama models here don't and would just ignore/choke on it)."""
+    if images:
+        content = [{"type": "text", "text": prompt}] + [{"type": "image_url", "image_url": {"url": u}} for u in images]
+    else:
+        content = prompt
+    messages = [{"role": "user", "content": content}]
     assistant_msg: dict = {}
     for _ in range(3):
         assistant_msg = await _ollama_chat(messages, tools=tools, think=think, timeout=timeout, model=model, background=background)
@@ -2059,14 +2066,19 @@ async def _web_search_snippets(query: str, limit: int = 4) -> list[str]:
     return [s for s in snippets if s]
 
 
-async def _recent_chat_log(channel: discord.abc.Messageable, limit: int = 25) -> str:
-    """Builds the chat-log text the radio prompts see. Includes other bots'
+_RADIO_MAX_IMAGES = 3  # cap how many images ride along per call - vision tokens add up fast
+
+
+async def _recent_chat_log(channel: discord.abc.Messageable, limit: int = 25) -> tuple[str, list[str]]:
+    """Builds the chat-log text the radio prompts see, plus the most recent
+    image URLs (capped) to actually send as vision input to models that
+    support it (the configured Haiku model does). Includes other bots'
     messages (just never this bot's own, to avoid feeding it back its own
     TALK/notify lines) tagged [user]/[bot] so the model knows which is
-    which, plus a textual description of any image attachments/embeds -
-    the model is text-only here, so it can't actually see pixels, but a
-    URL/title/description at least tells it something was shared."""
+    which. Embeds still only get a textual description - only real image
+    attachments/embed images are sent as vision input."""
     lines = []
+    images: list[str] = []
     try:
         async for msg in channel.history(limit=limit):
             if msg.author.id == bot.user.id:
@@ -2076,6 +2088,8 @@ async def _recent_chat_log(channel: discord.abc.Messageable, limit: int = 25) ->
             for att in msg.attachments:
                 if att.content_type and att.content_type.startswith("image/"):
                     extras.append(f"[image: {att.url}]")
+                    if len(images) < _RADIO_MAX_IMAGES:
+                        images.append(att.url)
                 elif att.filename:
                     extras.append(f"[attachment: {att.filename}]")
             for emb in msg.embeds:
@@ -2084,6 +2098,8 @@ async def _recent_chat_log(channel: discord.abc.Messageable, limit: int = 25) ->
                     extras.append(f"[embed: {' - '.join(parts)}]")
                 if emb.image and emb.image.url:
                     extras.append(f"[image: {emb.image.url}]")
+                    if len(images) < _RADIO_MAX_IMAGES:
+                        images.append(emb.image.url)
             text = " ".join(([content] if content else []) + extras).strip()
             if not text:
                 continue
@@ -2092,7 +2108,8 @@ async def _recent_chat_log(channel: discord.abc.Messageable, limit: int = 25) ->
     except discord.HTTPException:
         pass
     lines.reverse()
-    return "\n".join(lines) if lines else "(no recent messages)"
+    images.reverse()
+    return ("\n".join(lines) if lines else "(no recent messages)"), images[-_RADIO_MAX_IMAGES:]
 
 
 def _parse_radio_reply(reply: str):
@@ -2125,7 +2142,10 @@ def _parse_radio_reply(reply: str):
     return ("song", song, reason)
 
 
-async def _decide_radio_action(session: "_RadioSession", history: list[str], request: str | None, chat_log: str, research_notes: list[str] | None = None):
+async def _decide_radio_action(
+    session: "_RadioSession", history: list[str], request: str | None, chat_log: str,
+    research_notes: list[str] | None = None, images: list[str] | None = None,
+):
     """Returns an action tuple, or None if the background call timed out -
     which is routine on this box under load and handled silently (just skip
     this cycle), not announced as a break like a genuine Ollama outage is."""
@@ -2139,7 +2159,7 @@ async def _decide_radio_action(session: "_RadioSession", history: list[str], req
 
     break_reason = "the planner model's reply couldn't be parsed into a valid action"
     try:
-        reply = await _chat_with_tools(prompt, _RADIO_PLANNER_TOOLS, session, think="off", timeout=_RADIO_BACKGROUND_TIMEOUT, model=RADIO_BACKGROUND_MODEL, background=True)
+        reply = await _chat_with_tools(prompt, _RADIO_PLANNER_TOOLS, session, think="off", timeout=_RADIO_BACKGROUND_TIMEOUT, model=RADIO_BACKGROUND_MODEL, background=True, images=images)
     except asyncio.TimeoutError:
         return None
     except Exception as e:
@@ -2405,7 +2425,7 @@ Your own last few actions, most recent last (for continuity - don't just repeat 
 
 Current voice channel status line: {current_status}
 
-Recent text chat in the channel (oldest first):
+Recent text chat in the channel (oldest first) - any [image: ...] tags below may also be attached directly for you to actually look at, not just the URL:
 {chat_log}
 
 Most of the time there's nothing worth interrupting the music for - silence is the right call far more often than not. Reply with EXACTLY ONE of:
@@ -2424,14 +2444,14 @@ async def _maybe_interject(session: "_RadioSession", mixer: "_GuildMixer"):
     refreshes, so it never competes with queue-building for Ollama time."""
     if session.current_song_title is None or session.ducking:
         return
-    chat_log = await _recent_chat_log(session.text_channel)
+    chat_log, images = await _recent_chat_log(session.text_channel)
     research = "; ".join(session.research_notes) if session.research_notes else "(none yet)"
     recent_actions = "; ".join(session.recent_actions[-15:]) if session.recent_actions else "(none yet)"
     prompt = _RADIO_INTERJECT_PROMPT.format(
         research=research, chat_log=chat_log, recent_actions=recent_actions, current_status=session.current_status or "(none set)",
     )
     try:
-        reply = await _chat_with_tools(prompt, _RADIO_BASE_TOOLS, session, think="off", timeout=_RADIO_BACKGROUND_TIMEOUT, model=RADIO_BACKGROUND_MODEL, background=True)
+        reply = await _chat_with_tools(prompt, _RADIO_BASE_TOOLS, session, think="off", timeout=_RADIO_BACKGROUND_TIMEOUT, model=RADIO_BACKGROUND_MODEL, background=True, images=images)
     except asyncio.TimeoutError:
         return
     except Exception as e:
@@ -2461,9 +2481,9 @@ async def _radio_planner_loop(session: "_RadioSession", mixer: "_GuildMixer"):
             request = session.pending_request
             if request:
                 session.pending_request = None
-                chat_log = await _recent_chat_log(session.text_channel)
+                chat_log, images = await _recent_chat_log(session.text_channel)
                 try:
-                    action = await _decide_radio_action(session, session.history, request, chat_log, session.research_notes)
+                    action = await _decide_radio_action(session, session.history, request, chat_log, session.research_notes, images)
                 except Exception as e:
                     print(f"[bot] radio: planner decide (request) failed: {e}", flush=True)
                     await asyncio.sleep(3)
@@ -2495,10 +2515,10 @@ async def _radio_planner_loop(session: "_RadioSession", mixer: "_GuildMixer"):
                     await asyncio.sleep(2)
                 continue
 
-            chat_log = await _recent_chat_log(session.text_channel)
+            chat_log, images = await _recent_chat_log(session.text_channel)
             queued_titles = session.history + [i["info"]["title"] for i in session.upcoming if i["kind"] == "song"]
             try:
-                action = await _decide_radio_action(session, queued_titles, None, chat_log, session.research_notes)
+                action = await _decide_radio_action(session, queued_titles, None, chat_log, session.research_notes, images)
             except Exception as e:
                 print(f"[bot] radio: planner decide failed: {e}", flush=True)
                 await asyncio.sleep(5)
