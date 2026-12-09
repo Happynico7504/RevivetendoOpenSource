@@ -1245,8 +1245,8 @@ OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
 RADIO_MODEL = os.environ.get("REVIVETENDO_RADIO_MODEL", "qwen3:1.7b")
 RADIO_BACKGROUND_MODEL = os.environ.get("REVIVETENDO_RADIO_BACKGROUND_MODEL", "qwen3:0.6b")  # smaller/faster - nobody's waiting on these, but they shouldn't hog the box either
 RADIO_THINK = os.environ.get("REVIVETENDO_RADIO_THINK", "low")
-_RADIO_BACKGROUND_TIMEOUT = 300.0  # planner/interjection-check calls aren't blocking anyone's wait, so they get more slack
-_RADIO_FOREGROUND_TIMEOUT = 120.0  # live listener requests - someone's actively waiting on this reply
+_RADIO_BACKGROUND_TIMEOUT = 900.0  # planner/interjection-check calls aren't blocking anyone's wait, so they get more slack
+_RADIO_FOREGROUND_TIMEOUT = 300.0  # live listener requests - someone's actively waiting on this reply
 
 _radio_sessions: dict[int, "_RadioSession"] = {}  # guild ID -> active radio session
 
