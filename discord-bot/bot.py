@@ -2156,6 +2156,11 @@ async def _radio_planner_loop(session: "_RadioSession", mixer: "_GuildMixer"):
                     if item["kind"] == "break":
                         session.quiet_until = _time.monotonic() + item["seconds"]
                     session.upcoming.insert(0, item)  # requests jump the queue
+                elif action[0] == "song":
+                    # yt-dlp lookup failed - remember it as "already tried" so the
+                    # model doesn't just re-pick the same unplayable song forever.
+                    session.history.append(action[1])
+                    session.history = session.history[-20:]
                 continue
 
             if len(session.upcoming) >= _RADIO_QUEUE_TARGET:
@@ -2185,6 +2190,11 @@ async def _radio_planner_loop(session: "_RadioSession", mixer: "_GuildMixer"):
                 if item["kind"] == "break":
                     session.quiet_until = _time.monotonic() + item["seconds"]
                 session.upcoming.append(item)
+            elif action[0] == "song":
+                # yt-dlp lookup failed - remember it as "already tried" so the
+                # model doesn't just re-pick the same unplayable song forever.
+                session.history.append(action[1])
+                session.history = session.history[-20:]
     except asyncio.CancelledError:
         pass
 
