@@ -2194,11 +2194,11 @@ async def _set_voice_status(channel: discord.VoiceChannel, status: str | None, s
 
 
 async def _radio_say(session: "_RadioSession", mixer: "_GuildMixer", text: str):
-    # Spoken via TTS below, not echoed to the text channel - use the
-    # send_channel_message tool for anything that should also be posted
-    # (e.g. an actual @mention, which can't be heard).
-    await _set_voice_status(session.vc.channel, f"🎙️ {text}"[:60], session)
-
+    # Spoken via TTS below, not echoed to the text channel (use
+    # send_channel_message for that) and not auto-pushed into the voice
+    # channel status either - that's the model's own set_channel_status
+    # tool's job, raw spoken text would bypass its length cap/shortcode
+    # stripping and overwrite whatever it had deliberately set.
     try:
         embed = discord.Embed(title="Radio TTS (AI host)", color=0x5865F2, timestamp=_now())
         embed.add_field(name="Channel", value=session.vc.channel.mention)
