@@ -29,6 +29,31 @@ import yt_dlp
 import hashlib
 import json
 
+
+def _patch_voice_recv_remove_ssrc():
+    """Upstream bug in discord-ext-voice-recv: VoiceRecvClient._remove_ssrc
+    unconditionally does self._reader.speaking_timer.drop_ssrc(ssrc), with no
+    guard for self._reader still being the MISSING sentinel - unlike every
+    other method on the class, which all check `if self._reader:` first. We
+    hit this for real: it fires whenever a member leaves the voice channel
+    while we're connected but not actively listening (radio playing, or echo
+    off), which is routine for us, and an unhandled AttributeError here was
+    observed to break audio for the whole voice connection, not just
+    recording. Patched to match every other method's guard."""
+    cls = voice_recv.VoiceRecvClient
+
+    def _remove_ssrc(self, *, user_id: int) -> None:
+        ssrc = self._id_to_ssrc.pop(user_id, None)
+        if ssrc:
+            if self._reader:
+                self._reader.speaking_timer.drop_ssrc(ssrc)
+            self._ssrc_to_id.pop(ssrc, None)
+
+    cls._remove_ssrc = _remove_ssrc
+
+
+_patch_voice_recv_remove_ssrc()
+
 # Shared local Redis (same instance the Go services use). Fails open: if the
 # `redis` package is missing or Redis is down, every cache call is a miss/no-op.
 try:
