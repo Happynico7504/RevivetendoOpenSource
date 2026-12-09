@@ -1499,10 +1499,7 @@ Current voice channel status line: {current_status}
 
 Background research notes (from web searches you've already run in the background; may be empty or stale - use loosely, don't just read them out): {research}
 
-Recent text chat in the channel (oldest first) - any [image: ...] tags below may also be attached directly for you to actually look at, not just the URL:
-{chat_log}
-
-Actually read the recent chat above for what people are currently talking about - a game someone mentioned, a meme, a mood, a request phrased as a passing comment rather than a direct ask - and let that genuinely steer your pick/reason sometimes, not just explicit "play X" requests. Don't wait to be asked directly to pick up on the current topic. You can also just reply in text with send_channel_message when something's worth actually engaging with there - a question, a joke, a direct mention of you - rather than only ever reacting through what song you pick.
+You have a read_recent_chat tool - actually call it, don't just skip straight to picking. It tells you who's currently talking, what about (a game someone mentioned, a meme, a mood, a request phrased as a passing comment rather than a direct ask), and who replied to what - let that genuinely steer your pick/reason sometimes, not just explicit "play X" requests. Don't wait to be asked directly to pick up on the current topic. You can also just reply in text with send_channel_message when something's worth actually engaging with there - a question, a joke, a direct mention of you - rather than only ever reacting through what song you pick.
 
 You're also this channel's moderator while you're hosting: if that chat looks toxic, hateful, or breaks basic decency, you may grab the mic (TALK) to call it out briefly and kindly, and/or use the report_user_message tool to send it to the moderators (use get_server_rules first if you're unsure it actually breaks a rule). Otherwise ignore moderation entirely - most of the time you're just a fun DJ/talk-show host, not a cop, and it's fine to go a while without talking or reporting anything if the chat's fine. Actively check get_voice_channel_members every so often even without a specific reason to - it tells you who's listening AND what they're currently up to (a game, Spotify, a custom status), which is real context for the current vibe, not just a lookup for when you need a name. You also have set_channel_status/get_channel_status tools for the voice channel's visible status line, and get_user_notes/remember_user_note to recall or save what you know about specific people (music taste, preferences) from the chat log or voice channel - using any of these is optional and separate from your SEARCH/SONG/TALK reply below.
 
@@ -1510,10 +1507,10 @@ Reply with EXACTLY ONE of these three formats and nothing else:
 
 SEARCH: <a web search query - only if you want background info (trending songs, artist facts, a topic someone mentioned) before deciding>
 
-SONG: <artist or band> - <song title> OR a direct YouTube link (youtube.com/watch?v=..., youtu.be/..., music.youtube.com/...) - use the link directly, don't rewrite it into a title, if a listener requested one, pasted/shared one in the chat above, or you found one from a search
+SONG: <artist or band> - <song title> OR a direct YouTube link (youtube.com/watch?v=..., youtu.be/..., music.youtube.com/...) - use the link directly, don't rewrite it into a title, if a listener requested one, pasted/shared one in the chat, or you found one from a search
 REASON: <one short, fun sentence about why you picked it - plain speech only, no emoji/markdown, it gets read aloud by TTS>
 
-TALK: <something to say out loud on air right now instead of playing a song - react to the chat above, read a message out, make an announcement, or gently moderate - 1-3 sentences, spoken style, plain speech only, no emoji/markdown, it gets read aloud by TTS>
+TALK: <something to say out loud on air right now instead of playing a song - react to the chat, read a message out, make an announcement, or gently moderate - 1-3 sentences, spoken style, plain speech only, no emoji/markdown, it gets read aloud by TTS>
 
 Default to SONG. Only pick TALK when there's something genuinely worth saying (a real request to react to, actual moderation, a fun observation) - if nothing comes to mind, just play music instead of talking for the sake of it.
 
@@ -1523,10 +1520,7 @@ Vary your REASON/TALK wording every time - don't reuse the same sentence (or nea
 _RADIO_PICK_WITH_RESULTS_PROMPT = """Here's what a web search for "{query}" turned up:
 {results}
 
-Recent text chat in the channel (oldest first):
-{chat_log}
-
-Now reply with EXACTLY ONE of these two formats and nothing else:
+Now reply with EXACTLY ONE of these two formats and nothing else (you can still call read_recent_chat again first if you need another look at the chat):
 
 SONG: <artist or band> - <song title> OR a direct YouTube link
 REASON: <one short, fun sentence about why you picked it - plain speech only, no emoji/markdown, it gets read aloud by TTS>
@@ -1791,6 +1785,23 @@ _RADIO_BASE_TOOLS = [
                     "url": {"type": "string", "description": "The http(s) URL to fetch"},
                 },
                 "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_recent_chat",
+            "description": "Reads the most recent messages in the text channel - who sent each one, what they said, what they replied to (if anything), and any image/attachment/embed tags. Call this whenever you want to know what's currently being talked about, who's around, or need a real name for another tool - it's not handed to you automatically. Any [image: ...] tag you see is also attached directly for you to actually look at, not just the URL.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "limit": {
+                        "type": "integer",
+                        "description": "How many recent messages to fetch. Defaults to 25 if omitted.",
+                    }
+                },
+                "required": [],
             },
         },
     },
@@ -2117,6 +2128,11 @@ async def _run_radio_tools(
                     except Exception as e:
                         content = f"Failed to report: {e}"
                         failed = True
+            elif name == "read_recent_chat":
+                limit = args.get("limit")
+                limit = max(1, min(50, int(limit))) if isinstance(limit, (int, float)) else 25
+                chat_log, _images = await _recent_chat_log(session.text_channel, limit=limit)
+                content = chat_log
             elif name == "web_search":
                 query = str(args.get("query") or "").strip()
                 if not query:
@@ -2321,7 +2337,7 @@ def _parse_radio_reply(reply: str):
 
 
 async def _decide_radio_action(
-    session: "_RadioSession", history: list[str], request: str | None, chat_log: str,
+    session: "_RadioSession", history: list[str], request: str | None,
     research_notes: list[str] | None = None, images: list[str] | None = None,
 ):
     """Returns an action tuple, or None if the background call timed out -
@@ -2331,7 +2347,7 @@ async def _decide_radio_action(
     research = "; ".join(research_notes) if research_notes else "(none yet)"
     recent_actions = "; ".join(session.recent_actions[-15:]) if session.recent_actions else "(none yet)"
     prompt = _RADIO_PICK_PROMPT.format(
-        history=", ".join(history[-10:]) or "(none yet)", request_line=request_line, research=research, chat_log=chat_log,
+        history=", ".join(history[-10:]) or "(none yet)", request_line=request_line, research=research,
         recent_actions=recent_actions, current_status=session.current_status or "(none set)",
     )
 
@@ -2357,7 +2373,7 @@ async def _decide_radio_action(
         results_text = "\n".join(f"- {s}" for s in snippets) or "(no results)"
         try:
             reply = await _chat_with_tools(
-                _RADIO_PICK_WITH_RESULTS_PROMPT.format(query=query, results=results_text, chat_log=chat_log),
+                _RADIO_PICK_WITH_RESULTS_PROMPT.format(query=query, results=results_text),
                 _RADIO_PLANNER_TOOLS, session, think="off", timeout=_RADIO_BACKGROUND_TIMEOUT, model=RADIO_BACKGROUND_MODEL, background=True,
             )
         except asyncio.TimeoutError:
@@ -2611,16 +2627,13 @@ _RADIO_INTERJECT_PROMPT = """You are Qwen, hosting "Revivetendo Radio" live. A s
 
 Worth actively checking get_voice_channel_members every so often even without a specific reason to - it tells you who's listening and what they're currently up to (a game, Spotify, a custom status), which can itself be worth a shoutout.
 
-Actually read the recent chat below for what's currently being talked about - react to a real topic there rather than only ever interjecting about the song/research notes.
+Call read_recent_chat for what's currently being talked about - react to a real topic there rather than only ever interjecting about the song/research notes.
 
 Background research notes you can draw on: {research}
 
 Your own last few actions, most recent last (for continuity - don't just repeat what you just did): {recent_actions}
 
 Current voice channel status line: {current_status}
-
-Recent text chat in the channel (oldest first) - any [image: ...] tags below may also be attached directly for you to actually look at, not just the URL:
-{chat_log}
 
 Most of the time there's nothing worth interrupting the music for - silence is the right call far more often than not. Reply with EXACTLY ONE of:
 
@@ -2638,11 +2651,11 @@ async def _maybe_interject(session: "_RadioSession", mixer: "_GuildMixer"):
     refreshes, so it never competes with queue-building for Ollama time."""
     if session.current_song_title is None or session.ducking:
         return
-    chat_log, images = await _recent_chat_log(session.text_channel)
+    _, images = await _recent_chat_log(session.text_channel)
     research = "; ".join(session.research_notes) if session.research_notes else "(none yet)"
     recent_actions = "; ".join(session.recent_actions[-15:]) if session.recent_actions else "(none yet)"
     prompt = _RADIO_INTERJECT_PROMPT.format(
-        research=research, chat_log=chat_log, recent_actions=recent_actions, current_status=session.current_status or "(none set)",
+        research=research, recent_actions=recent_actions, current_status=session.current_status or "(none set)",
     )
     try:
         reply = await _chat_with_tools(prompt, _RADIO_BASE_TOOLS, session, think="off", timeout=_RADIO_BACKGROUND_TIMEOUT, model=RADIO_BACKGROUND_MODEL, background=True, images=images)
@@ -2675,9 +2688,9 @@ async def _radio_planner_loop(session: "_RadioSession", mixer: "_GuildMixer"):
             request = session.pending_request
             if request:
                 session.pending_request = None
-                chat_log, images = await _recent_chat_log(session.text_channel)
+                _, images = await _recent_chat_log(session.text_channel)
                 try:
-                    action = await _decide_radio_action(session, session.history, request, chat_log, session.research_notes, images)
+                    action = await _decide_radio_action(session, session.history, request, session.research_notes, images)
                 except Exception as e:
                     print(f"[bot] radio: planner decide (request) failed: {e}", flush=True)
                     await asyncio.sleep(3)
@@ -2709,10 +2722,10 @@ async def _radio_planner_loop(session: "_RadioSession", mixer: "_GuildMixer"):
                     await asyncio.sleep(2)
                 continue
 
-            chat_log, images = await _recent_chat_log(session.text_channel)
+            _, images = await _recent_chat_log(session.text_channel)
             queued_titles = session.history + [i["info"]["title"] for i in session.upcoming if i["kind"] == "song"]
             try:
-                action = await _decide_radio_action(session, queued_titles, None, chat_log, session.research_notes, images)
+                action = await _decide_radio_action(session, queued_titles, None, session.research_notes, images)
             except Exception as e:
                 print(f"[bot] radio: planner decide failed: {e}", flush=True)
                 await asyncio.sleep(5)
