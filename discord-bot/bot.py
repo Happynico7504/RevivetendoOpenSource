@@ -1249,6 +1249,32 @@ RADIO_THINK = os.environ.get("REVIVETENDO_RADIO_THINK", "low")
 _RADIO_BACKGROUND_TIMEOUT = 900.0  # planner/interjection-check calls aren't blocking anyone's wait, so they get more slack
 _RADIO_FOREGROUND_TIMEOUT = 300.0  # live listener requests - someone's actively waiting on this reply
 
+
+class _RateLimiter:
+    """Enforces a minimum spacing between calls across all callers - the
+    next acquire() after one that just ran blocks until that spacing has
+    elapsed, rather than dropping/rejecting it outright."""
+
+    def __init__(self, min_interval: float):
+        self._min_interval = min_interval
+        self._lock = asyncio.Lock()
+        self._next_allowed = 0.0
+
+    async def acquire(self):
+        async with self._lock:
+            wait = self._next_allowed - _time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            self._next_allowed = _time.monotonic() + self._min_interval
+
+
+# Background model calls (planner picks, interjection checks, failure
+# explanations) now hit the same billed remote API as foreground ones and
+# run far more often - this caps how fast they can fire, independent of how
+# busy the planner loop gets, so a cost spike can't sneak in unnoticed.
+_RADIO_BACKGROUND_RATE_LIMIT_SECONDS = float(os.environ.get("REVIVETENDO_RADIO_BACKGROUND_RATE_LIMIT_SECONDS", "5.0"))
+_radio_background_limiter = _RateLimiter(_RADIO_BACKGROUND_RATE_LIMIT_SECONDS)
+
 _radio_sessions: dict[int, "_RadioSession"] = {}  # guild ID -> active radio session
 
 _YTDL_OPTS = {
@@ -1433,14 +1459,18 @@ class _RadioSession:
 
 async def _ollama_chat(
     messages: list[dict], tools: list[dict] | None = None, think: str | None = RADIO_THINK,
-    timeout: float = 120.0, model: str = RADIO_MODEL,
+    timeout: float = 120.0, model: str = RADIO_MODEL, background: bool = False,
 ) -> dict:
     """Calls the ai-backend gateway's OpenAI-compatible /v1/chat/completions
     (which itself routes to local Ollama or a configured remote provider,
     by model name - see ai-backend/gateway/gateway.py) and returns the raw
     assistant message dict (content, and tool_calls if the model used one,
     with each tool_calls[].function.arguments as a JSON string, per the
-    OpenAI shape)."""
+    OpenAI shape). background=True rate-limits the call (see
+    _radio_background_limiter) - set by every background (non-interactive)
+    caller, never by a live listener request."""
+    if background:
+        await _radio_background_limiter.acquire()
     payload = {"model": model, "messages": messages, "stream": False, "timeout": timeout}
     if tools:
         payload["tools"] = tools
@@ -1607,7 +1637,7 @@ async def _explain_tool_failure(name: str, args: dict, content: str) -> str:
         "In ONE short, plain sentence, explain what went wrong and why, for a moderator reading a log - no apology, just the explanation."
     )
     try:
-        msg = await _ollama_chat([{"role": "user", "content": prompt}], think="off", timeout=30.0, model=RADIO_BACKGROUND_MODEL)
+        msg = await _ollama_chat([{"role": "user", "content": prompt}], think="off", timeout=30.0, model=RADIO_BACKGROUND_MODEL, background=True)
         explanation = (msg.get("content") or "").strip().splitlines()[0].strip()[:500]
         return explanation or "(model gave no explanation)"
     except Exception as e:
@@ -1717,7 +1747,8 @@ async def _run_radio_tools(
 
 async def _chat_with_tools(
     prompt: str, tools: list[dict], session: "_RadioSession",
-    think: str | None = RADIO_THINK, timeout: float = 120.0, model: str = RADIO_MODEL, **tool_ctx,
+    think: str | None = RADIO_THINK, timeout: float = 120.0, model: str = RADIO_MODEL,
+    background: bool = False, **tool_ctx,
 ) -> str:
     """Runs prompt through Ollama, executing any tool calls (status/rules/
     reports) and re-asking, up to 3 rounds, then returns the final text
@@ -1725,7 +1756,7 @@ async def _chat_with_tools(
     messages = [{"role": "user", "content": prompt}]
     assistant_msg: dict = {}
     for _ in range(3):
-        assistant_msg = await _ollama_chat(messages, tools=tools, think=think, timeout=timeout, model=model)
+        assistant_msg = await _ollama_chat(messages, tools=tools, think=think, timeout=timeout, model=model, background=background)
         tool_calls = assistant_msg.get("tool_calls")
         if not tool_calls:
             return assistant_msg.get("content") or ""
@@ -1805,7 +1836,7 @@ async def _decide_radio_action(session: "_RadioSession", history: list[str], req
     )
 
     try:
-        reply = await _chat_with_tools(prompt, _RADIO_PLANNER_TOOLS, session, think="off", timeout=_RADIO_BACKGROUND_TIMEOUT, model=RADIO_BACKGROUND_MODEL)
+        reply = await _chat_with_tools(prompt, _RADIO_PLANNER_TOOLS, session, think="off", timeout=_RADIO_BACKGROUND_TIMEOUT, model=RADIO_BACKGROUND_MODEL, background=True)
     except asyncio.TimeoutError:
         return None
     except Exception as e:
@@ -1825,7 +1856,7 @@ async def _decide_radio_action(session: "_RadioSession", history: list[str], req
         try:
             reply = await _chat_with_tools(
                 _RADIO_PICK_WITH_RESULTS_PROMPT.format(query=query, results=results_text, chat_log=chat_log),
-                _RADIO_PLANNER_TOOLS, session, think="off", timeout=_RADIO_BACKGROUND_TIMEOUT, model=RADIO_BACKGROUND_MODEL,
+                _RADIO_PLANNER_TOOLS, session, think="off", timeout=_RADIO_BACKGROUND_TIMEOUT, model=RADIO_BACKGROUND_MODEL, background=True,
             )
         except asyncio.TimeoutError:
             return None
@@ -2080,7 +2111,7 @@ async def _maybe_interject(session: "_RadioSession", mixer: "_GuildMixer"):
     research = "; ".join(session.research_notes) if session.research_notes else "(none yet)"
     prompt = _RADIO_INTERJECT_PROMPT.format(research=research, chat_log=chat_log)
     try:
-        reply = await _chat_with_tools(prompt, _RADIO_BASE_TOOLS, session, think="off", timeout=_RADIO_BACKGROUND_TIMEOUT, model=RADIO_BACKGROUND_MODEL)
+        reply = await _chat_with_tools(prompt, _RADIO_BASE_TOOLS, session, think="off", timeout=_RADIO_BACKGROUND_TIMEOUT, model=RADIO_BACKGROUND_MODEL, background=True)
     except asyncio.TimeoutError:
         return
     except Exception as e:
