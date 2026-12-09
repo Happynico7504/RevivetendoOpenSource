@@ -1763,6 +1763,14 @@ _RADIO_BASE_TOOLS = [
                 "required": ["query"],
             },
         },
+        # Marks the end of the cacheable prefix (Anthropic prompt caching) -
+        # this tool list is identical on every single radio call (pick,
+        # interject, live-action all share it), so caching everything up to
+        # and including it avoids re-billing/re-processing the same ~10 tool
+        # schemas on every call. Only does anything for the remote Anthropic
+        # path (via the gateway's near-passthrough forwarding) - harmless
+        # elsewhere since it's just an extra, ignored field.
+        "cache_control": {"type": "ephemeral"},
     },
 ]
 
