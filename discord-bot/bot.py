@@ -176,6 +176,7 @@ def db_init():
 intents = discord.Intents.default()
 intents.members = True
 intents.message_content = True
+intents.presences = True  # lets the radio host see members' Discord activity/rich presence (Discord Developer Portal: enable the "Presence Intent" privileged intent for this bot, or members show no activity)
 
 bot = commands.Bot(command_prefix="!", intents=intents)
 _guild = discord.Object(id=GUILD_ID)
@@ -1616,7 +1617,7 @@ _RADIO_BASE_TOOLS = [
         "type": "function",
         "function": {
             "name": "get_voice_channel_members",
-            "description": "Lists who's currently in the voice channel you're hosting in - useful for greeting people by name, checking who's listening, or resolving who a chat message is about.",
+            "description": "Lists who's currently in the voice channel you're hosting in, along with what their Discord status/activity shows right now (a game, Spotify, a custom status) if anything - useful for greeting people by name, checking who's listening, resolving who a chat message is about, or picking up on the current vibe (e.g. someone's playing a game you could comment on or theme a pick around). For linked Pretendo accounts this can include their real Wii U/3DS game.",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -1753,6 +1754,28 @@ async def _fetch_server_rules() -> str:
     return text
 
 
+def _describe_activity(member: "discord.Member") -> str | None:
+    """A short human-readable description of what a member's Discord rich
+    presence currently shows, or None if there's nothing set. For linked
+    Pretendo accounts this already carries the real Wii U/3DS game they're
+    playing - that's synced onto their Discord presence by the separate
+    Discord Rich Presence feature (account-proxy/discord_presence.go), so
+    reading it here covers both native Discord activity and Nintendo
+    activity without duplicating that title-name lookup."""
+    for activity in member.activities:
+        if isinstance(activity, discord.CustomActivity) and activity.name:
+            return activity.name
+        if isinstance(activity, discord.Spotify):
+            return f"listening to {activity.title} by {activity.artist}"
+        if isinstance(activity, discord.Activity):
+            verb = {discord.ActivityType.playing: "playing", discord.ActivityType.watching: "watching",
+                    discord.ActivityType.listening: "listening to", discord.ActivityType.streaming: "streaming",
+                    discord.ActivityType.competing: "competing in"}.get(activity.type, "playing")
+            if activity.name:
+                return f"{verb} {activity.name}"
+    return None
+
+
 def _resolve_member(query: str) -> "discord.Member | None":
     """Best-effort match of a name/mention/id the model gave to an actual
     guild member - same identity /whois resolves PNIDs from."""
@@ -1836,8 +1859,15 @@ async def _run_radio_tools(
                             pnid = linked_pnid(cur, str(member.id))
                     content = f"{member.display_name} ({member}) → PNID {pnid}" if pnid else f"{member.display_name} ({member}) has no linked PNID."
             elif name == "get_voice_channel_members":
-                members = [m.display_name for m in session.vc.channel.members if not m.bot]
-                content = ("Currently in the voice channel: " + ", ".join(members)) if members else "Nobody is in the voice channel right now."
+                humans = [m for m in session.vc.channel.members if not m.bot]
+                if not humans:
+                    content = "Nobody is in the voice channel right now."
+                else:
+                    lines = []
+                    for m in humans:
+                        activity = _describe_activity(m)
+                        lines.append(f"{m.display_name} ({activity})" if activity else m.display_name)
+                    content = "Currently in the voice channel: " + ", ".join(lines)
             elif name == "mention_user":
                 query = str(args.get("discord_user") or "").strip()
                 member = _resolve_member(query)
