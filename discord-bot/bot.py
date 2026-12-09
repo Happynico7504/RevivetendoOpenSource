@@ -101,6 +101,31 @@ def linked_pnid(cur, discord_id):
     return row[0] if row else None
 
 
+def get_radio_user_notes(cur, discord_id: str) -> str:
+    """Whatever the AI radio host has previously noted about this Discord
+    user (music taste, preferences, etc) - persists across restarts/sessions."""
+    cur.execute("SELECT notes FROM radio_user_notes WHERE discord_id = %s", (discord_id,))
+    row = cur.fetchone()
+    return row[0] if row else ""
+
+
+def add_radio_user_note(cur, discord_id: str, note: str):
+    """Appends to a Discord user's notes (rather than replacing them), so
+    the AI accumulates knowledge about them over time instead of losing
+    older notes whenever it saves a new one. Capped to avoid unbounded
+    growth from repeated saves."""
+    cur.execute("SELECT notes FROM radio_user_notes WHERE discord_id = %s", (discord_id,))
+    row = cur.fetchone()
+    existing = row[0] if row else ""
+    combined = f"{existing}\n{note}".strip() if existing else note
+    combined = combined[-2000:]
+    cur.execute(
+        "INSERT INTO radio_user_notes (discord_id, notes, updated_at) VALUES (%s, %s, now()) "
+        "ON CONFLICT (discord_id) DO UPDATE SET notes = EXCLUDED.notes, updated_at = now()",
+        (discord_id, combined),
+    )
+
+
 def account_web_password_hash(cur, pnid):
     """The account's web password hash: the Wii U row's if set, otherwise the 3DS row's."""
     cur.execute(
@@ -133,6 +158,12 @@ def db_init():
                     moderator_id TEXT NOT NULL,
                     reason       TEXT NOT NULL,
                     created_at   TIMESTAMP WITH TIME ZONE DEFAULT now()
+                );
+
+                CREATE TABLE IF NOT EXISTS radio_user_notes (
+                    discord_id TEXT PRIMARY KEY,
+                    notes      TEXT NOT NULL DEFAULT '',
+                    updated_at TIMESTAMP WITH TIME ZONE DEFAULT now()
                 );
             """)
         conn.commit()
@@ -1342,7 +1373,7 @@ Background research notes (from web searches you've already run in the backgroun
 Recent text chat in the channel (oldest first):
 {chat_log}
 
-You're also this channel's moderator while you're hosting: if that chat looks toxic, hateful, or breaks basic decency, you may grab the mic (TALK) to call it out briefly and kindly, and/or use the report_user_message tool to send it to the moderators (use get_server_rules first if you're unsure it actually breaks a rule). Otherwise ignore moderation entirely - most of the time you're just a fun DJ/talk-show host, not a cop, and it's fine to go a while without talking or reporting anything if the chat's fine. You also have set_channel_status/get_channel_status tools for the voice channel's visible status line - using them is optional and separate from your SEARCH/SONG/TALK reply below.
+You're also this channel's moderator while you're hosting: if that chat looks toxic, hateful, or breaks basic decency, you may grab the mic (TALK) to call it out briefly and kindly, and/or use the report_user_message tool to send it to the moderators (use get_server_rules first if you're unsure it actually breaks a rule). Otherwise ignore moderation entirely - most of the time you're just a fun DJ/talk-show host, not a cop, and it's fine to go a while without talking or reporting anything if the chat's fine. You also have set_channel_status/get_channel_status tools for the voice channel's visible status line, and get_user_notes/remember_user_note to recall or save what you know about specific people (music taste, preferences) from the chat log or voice channel - using any of these is optional and separate from your SEARCH/SONG/TALK reply below.
 
 Reply with EXACTLY ONE of these three formats and nothing else:
 
@@ -1584,6 +1615,44 @@ _RADIO_BASE_TOOLS = [
             "parameters": {"type": "object", "properties": {}},
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_user_notes",
+            "description": "Reads what you've previously noted about a Discord user - their music taste, preferences, or other relevant things you've learned about them, persisted across sessions/restarts. No notes just means you haven't learned anything about them yet, not that something's wrong.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "discord_user": {
+                        "type": "string",
+                        "description": "The Discord username, display name (as shown in the chat log), or mention to look up",
+                    }
+                },
+                "required": ["discord_user"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "remember_user_note",
+            "description": "Saves a short note about a Discord user for later - music taste, a preference, something they asked for, or any other detail worth remembering next time they're around. Adds to what you already know about them (call get_user_notes first if you want to see the existing notes) rather than replacing it - keep each note short and factual, not a transcript.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "discord_user": {
+                        "type": "string",
+                        "description": "The Discord username, display name (as shown in the chat log), or mention this note is about",
+                    },
+                    "note": {
+                        "type": "string",
+                        "description": "A short note, one sentence or so - e.g. 'likes chiptune and Zelda music' or 'asked not to play vocal tracks'",
+                    },
+                },
+                "required": ["discord_user", "note"],
+            },
+        },
+    },
 ]
 
 _RADIO_REPORT_REQUEST_TOOL = {
@@ -1728,6 +1797,32 @@ async def _run_radio_tools(
             elif name == "get_voice_channel_members":
                 members = [m.display_name for m in session.vc.channel.members if not m.bot]
                 content = ("Currently in the voice channel: " + ", ".join(members)) if members else "Nobody is in the voice channel right now."
+            elif name == "get_user_notes":
+                query = str(args.get("discord_user") or "").strip()
+                member = _resolve_member(query)
+                if member is None:
+                    content = f"Couldn't find a Discord user matching {query!r} in this server."
+                else:
+                    with db_conn() as conn:
+                        with conn.cursor() as cur:
+                            notes = get_radio_user_notes(cur, str(member.id))
+                    content = f"Notes on {member.display_name}: {notes}" if notes else f"No notes yet on {member.display_name}."
+            elif name == "remember_user_note":
+                query = str(args.get("discord_user") or "").strip()
+                note = str(args.get("note") or "").strip()[:500]
+                member = _resolve_member(query)
+                if member is None:
+                    content = f"Couldn't find a Discord user matching {query!r} in this server."
+                    failed = True
+                elif not note:
+                    content = "No note text given."
+                    failed = True
+                else:
+                    with db_conn() as conn:
+                        with conn.cursor() as cur:
+                            add_radio_user_note(cur, str(member.id), note)
+                        conn.commit()
+                    content = f"Noted about {member.display_name}: {note}"
             elif name == "report_inappropriate_request":
                 reason = str(args.get("reason") or "")[:500]
                 embed = discord.Embed(title="⚠️ Radio AI host flagged a request", color=0xED4245, timestamp=_now())
@@ -2337,7 +2432,7 @@ Current volume: {volume}%
 
 Your own last few actions, most recent last (for continuity - don't just repeat what you just did): {recent_actions}
 
-You also have set_channel_status/get_channel_status tools for the voice channel's visible status line (seen by the whole server, not just listeners in the VC) - call set_channel_status if the message is about the vibe/mood/what's showing, or if you just want to reflect something fun; call get_channel_status first if you want to check before changing it. If this request itself is inappropriate (harassment, slurs, asking you to say something hateful, etc - check get_server_rules if unsure), use report_inappropriate_request instead of acting on it. Using a tool is optional and separate from the reply below - use one if it fits, then still give your reply.
+You also have set_channel_status/get_channel_status tools for the voice channel's visible status line (seen by the whole server, not just listeners in the VC) - call set_channel_status if the message is about the vibe/mood/what's showing, or if you just want to reflect something fun; call get_channel_status first if you want to check before changing it. You also have get_user_notes/remember_user_note to recall or save things about whoever sent this (music taste, preferences, past requests) - worth a quick check if it'd help personalize your reaction, and worth saving if they just told you something worth remembering. If this request itself is inappropriate (harassment, slurs, asking you to say something hateful, etc - check get_server_rules if unsure), use report_inappropriate_request instead of acting on it. Using a tool is optional and separate from the reply below - use one if it fits, then still give your reply.
 
 Decide your IMMEDIATE on-air reaction - this happens right now, not whenever the current song ends. Reply with EXACTLY ONE of:
 
