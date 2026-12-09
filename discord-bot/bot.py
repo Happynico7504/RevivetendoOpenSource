@@ -1394,13 +1394,93 @@ _YTDL_OPTS = {
     "js_runtimes": {"node": {}},
 }
 # YouTube also blocks this VPS's datacenter IP with "Sign in to confirm you're
-# not a bot" on plain requests. The documented fix is cookies from a real
-# signed-in account (exported e.g. with the "Get cookies.txt" browser
-# extension) - point YTDLP_COOKIES_FILE at that file. Without it, YouTube
-# lookups will keep failing regardless of the JS runtime fix above.
+# not a bot" on plain requests. Two logins can fix that: exported browser
+# cookies (YTDLP_COOKIES_FILE, below - works but goes stale whenever that
+# browser session does), or the youtube-oauth service's OAuth2 login (see
+# ai-backend/youtube-oauth/), checked fresh on every lookup below since it
+# can change (go stale, get fixed by /revivetendo_radio's
+# refresh_youtube_login tool, or a human completing a fresh device-code
+# login) without a bot restart. OAuth2 is preferred when its last known
+# check was ok and recent; cookies are the fallback otherwise.
 _YTDLP_COOKIES_FILE = os.environ.get("YTDLP_COOKIES_FILE")
 if _YTDLP_COOKIES_FILE and os.path.isfile(_YTDLP_COOKIES_FILE):
     _YTDL_OPTS["cookiefile"] = _YTDLP_COOKIES_FILE
+
+_YOUTUBE_OAUTH_STATUS_FILE = os.environ.get("YOUTUBE_OAUTH_STATUS_FILE", "/nico-pretendo-bridge/run/youtube-oauth-status.json")
+_YOUTUBE_OAUTH_TRIGGER_FILE = os.environ.get("YOUTUBE_OAUTH_TRIGGER_FILE", "/nico-pretendo-bridge/run/requests/youtube-oauth-refresh-now")
+_YOUTUBE_OAUTH_CHECK_INTERVAL = float(os.environ.get("YOUTUBE_OAUTH_CHECK_INTERVAL", "1800"))
+
+
+def _youtube_oauth_status() -> dict:
+    """Reads the youtube-oauth service's last known status. Not cached -
+    this can change between calls (the service runs independently) and
+    reads are cheap/local."""
+    try:
+        with open(_YOUTUBE_OAUTH_STATUS_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _youtube_oauth_ready() -> bool:
+    """True only if the service's last check was ok AND recent enough that
+    its cached token is unlikely to have silently gone stale since - a
+    stale/absent status is treated the same as "not ready" so lookups
+    fall back to cookies instead of risking the oauth2 plugin's own
+    blocking device-code re-auth flow inline in a song pick."""
+    status = _youtube_oauth_status()
+    if not status.get("ok"):
+        return False
+    checked_at = status.get("checked_at")
+    if not isinstance(checked_at, (int, float)):
+        return False
+    return (_time.time() - checked_at) < _YOUTUBE_OAUTH_CHECK_INTERVAL * 2
+
+
+def _ytdl_opts() -> dict:
+    """_YTDL_OPTS, with oauth2 login swapped in instead of cookies when
+    it's ready - evaluated per-call so a login fixed (or broken) after
+    startup takes effect without a bot restart."""
+    opts = dict(_YTDL_OPTS)
+    if _youtube_oauth_ready():
+        opts.pop("cookiefile", None)
+        opts["username"] = "oauth2"
+        opts["password"] = ""
+    return opts
+
+
+async def _trigger_youtube_oauth_refresh() -> str:
+    """Touches the youtube-oauth service's trigger file and waits briefly
+    for it to actually run a fresh check, then reports the result - for
+    the refresh_youtube_login tool. If a brand new device-code login is
+    needed, the service can't complete that itself (needs a human to
+    visit a URL and type a code), so this surfaces that clearly instead
+    of just saying "not ok"."""
+    before = _youtube_oauth_status().get("checked_at")
+    try:
+        os.makedirs(os.path.dirname(_YOUTUBE_OAUTH_TRIGGER_FILE), exist_ok=True)
+        with open(_YOUTUBE_OAUTH_TRIGGER_FILE, "w") as f:
+            f.write("")
+    except OSError as e:
+        return f"Couldn't request a refresh: {e}"
+
+    for _ in range(20):
+        await asyncio.sleep(1)
+        status = _youtube_oauth_status()
+        checked_at = status.get("checked_at")
+        if isinstance(checked_at, (int, float)) and checked_at != before:
+            if status.get("ok"):
+                return "YouTube login is valid."
+            message = str(status.get("message") or "unknown error")
+            if "device" in message.lower() or "oauth" in message.lower():
+                return (
+                    f"YouTube login needs a fresh sign-in: {message}. "
+                    "This needs a human - check the youtube-oauth service's own log for a "
+                    "verification URL and code, since nothing here can complete that step."
+                )
+            return f"YouTube login check failed: {message}"
+
+    return "No response from the youtube-oauth service within 20s - it may not be running."
 _YTDL_FFMPEG_OPTIONS = {
     "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
     "options": "-vn",
@@ -1763,6 +1843,14 @@ _RADIO_BASE_TOOLS = [
                 "required": ["query"],
             },
         },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "refresh_youtube_login",
+            "description": "Forces an immediate check/refresh of the YouTube login used for song lookups, and reports whether it's valid. Use this if song picks keep failing in a way that smells like an expired/blocked login (not just one bad search) - it's a quick status check, not a fix you need to reach for proactively.",
+            "parameters": {"type": "object", "properties": {}},
+        },
         # Marks the end of the cacheable prefix (Anthropic prompt caching) -
         # this tool list is identical on every single radio call (pick,
         # interject, live-action all share it), so caching everything up to
@@ -2035,6 +2123,8 @@ async def _run_radio_tools(
                 else:
                     snippets = await _web_search_snippets(query)
                     content = "\n".join(f"- {s}" for s in snippets) if snippets else "No results."
+            elif name == "refresh_youtube_login":
+                content = await _trigger_youtube_oauth_refresh()
             else:
                 content = f"Unknown tool {name!r}."
                 failed = True
@@ -2312,7 +2402,7 @@ def _extract_youtube_audio(query: str) -> dict:
     # ytsearch1, which would otherwise treat the URL itself as a search
     # string and could return something unrelated entirely.
     target = query if _YOUTUBE_URL_RE.match(query.strip()) else f"ytsearch1:{query}"
-    with yt_dlp.YoutubeDL(_YTDL_OPTS) as ytdl:
+    with yt_dlp.YoutubeDL(_ytdl_opts()) as ytdl:
         info = ytdl.extract_info(target, download=False)
     if "entries" in info:
         entries = [e for e in (info.get("entries") or []) if e]

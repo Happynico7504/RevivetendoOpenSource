@@ -412,6 +412,24 @@ fi
 
 DISCORD_BOT_PY="$ROOT/discord-bot/.venv/bin/python3"
 [ -x "$DISCORD_BOT_PY" ] || DISCORD_BOT_PY=python3
+
+# youtube-oauth: keeps /revivetendo_radio's YouTube OAuth2 login (the
+# yt-dlp-youtube-oauth2 plugin) valid, as an alternative to the brittle
+# exported-browser-cookies auth (YTDLP_COOKIES_FILE) - see
+# ai-backend/youtube-oauth/refresh_youtube_oauth.py for the full story,
+# including the two bugs patched there against yt-dlp 2026.12.06's plugin.
+# Uses discord-bot's venv since that's where yt_dlp + the plugin are
+# installed (shares its cache dir, so a token this refreshes is the same
+# one bot.py's own yt-dlp calls pick up). Runs even without the plugin
+# installed - it'll just keep failing its own check/log that clearly
+# instead of silently doing nothing.
+YOUTUBE_OAUTH_PID=""
+YOUTUBE_OAUTH_MAIN="$ROOT/ai-backend/youtube-oauth/refresh_youtube_oauth.py"
+if [ -f "$YOUTUBE_OAUTH_MAIN" ]; then
+	(autostart youtube-oauth "$LOG/youtube-oauth.log" "$DISCORD_BOT_PY" "$YOUTUBE_OAUTH_MAIN") &
+	YOUTUBE_OAUTH_PID=$!
+fi
+
 # yt-dlp (used by /revivetendo_radio) needs Node >=22 for its JS challenge
 # solver; the system's node is older, so a standalone newer Node (see
 # discord-bot/node-runtime/, no root needed to install) goes first on PATH
@@ -446,6 +464,9 @@ if [ -n "$POT_PROVIDER_PID" ]; then
 fi
 if [ -n "$MII_BOT_PID" ]; then
 	SERVICES+=(mii-bot)
+fi
+if [ -n "$YOUTUBE_OAUTH_PID" ]; then
+	SERVICES+=(youtube-oauth)
 fi
 if [ -n "$RELAYHUB_PID" ]; then
 	SERVICES+=(relayhub)
