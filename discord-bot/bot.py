@@ -2067,7 +2067,7 @@ async def _chat_with_tools(
         content = prompt
     messages = [{"role": "user", "content": content}]
     assistant_msg: dict = {}
-    rounds = 4
+    rounds = 25
     for i in range(rounds):
         # Force a plain-text answer on the last round (no tools offered) -
         # otherwise a model that keeps reaching for tools instead of ever
@@ -2709,6 +2709,8 @@ VOLUME: <0-200>                        (set the playback volume to this percent 
 TALK: <1-2 sentences, spoken style, plain speech only, no emoji/markdown, it gets read aloud by TTS>    (react out loud without changing playback - e.g. acknowledging a request, chatting back)
 QUEUE: <short note>                    (do nothing right now - just take this into account when picking the next song)
 
+Nothing else confirms this request was received - the slash command itself only gets a bare checkmark. If it's worth acknowledging in text (e.g. confirming you'll queue it), use send_channel_message yourself.
+
 Pick whichever best fits the message. When unsure, prefer QUEUE.
 
 Don't fall back on the same canned phrase you've used for other requests - react to what THIS specific message actually says (quote or paraphrase it), even when the action you end up picking is the same one as last time.
@@ -2808,7 +2810,6 @@ async def _handle_live_request(session: "_RadioSession", message: str, requester
         session.record_action(f"Talked: {action[1]}")
     else:
         session.request(message)
-        await _radio_notify(session, f"🎶 Got it — I'll take \"{message}\" into account next!")
         session.record_action(f"Queued a note for later: {action[1]}")
 
 
@@ -2836,7 +2837,7 @@ async def revivetendo_radio(
         if session is None:
             await interaction.response.send_message("❌ Radio isn't running in this server — use `/revivetendo_radio state:on` first.", ephemeral=True)
             return
-        await interaction.response.send_message(f"🎶 On it — thinking about \"{message}\"...")
+        await interaction.response.send_message("✅")
         asyncio.ensure_future(_handle_live_request(session, message, interaction.user))
         return
 
@@ -2852,7 +2853,7 @@ async def revivetendo_radio(
     existing = _radio_sessions.get(guild_id)
     if existing is not None:
         if message:
-            await interaction.response.send_message(f"🎶 On it — thinking about \"{message}\"...")
+            await interaction.response.send_message("✅")
             asyncio.ensure_future(_handle_live_request(existing, message, interaction.user))
         else:
             await interaction.response.send_message("📻 Radio's already on in this server.", ephemeral=True)
