@@ -98,6 +98,8 @@ source "$ROOT/wiiu-chat-secure/.env"
 [ -f "$ROOT/discord-bot/.env" ] && source "$ROOT/discord-bot/.env"
 # Wii Karaoke U secrets; account-proxy needs WAHP_SERVICE_TOKEN_KEY too
 [ -f "$ROOT/wiikaraoke-server/.env" ] && source "$ROOT/wiikaraoke-server/.env"
+# ai-backend gateway's remote OpenAI-compatible provider config, if any
+[ -f "$ROOT/ai-backend/.env" ] && source "$ROOT/ai-backend/.env"
 set +a
 
 LOG="$ROOT/log"
@@ -281,6 +283,21 @@ else
 	echo "==> ai-backend not started: no binary at $OLLAMA_DIR/bin/ollama"
 fi
 
+# ai-backend gateway: a single internal OpenAI-compatible endpoint
+# (127.0.0.1:11500, POST /v1/chat/completions) that bot.py and any future
+# client call instead of talking to Ollama directly. It routes each request
+# by model name - local Ollama models go straight through, and a model
+# named "remote:<model>" is forwarded to a configured external
+# OpenAI-compatible API (AI_GATEWAY_REMOTE_BASE_URL/AI_GATEWAY_REMOTE_API_KEY
+# in ai-backend/.env) instead. See ai-backend/gateway/gateway.py.
+AI_GATEWAY_PID=""
+AI_GATEWAY_PY="$ROOT/ai-backend/.venv/bin/python3"
+[ -x "$AI_GATEWAY_PY" ] || AI_GATEWAY_PY=python3
+if [ -f "$ROOT/ai-backend/gateway/gateway.py" ]; then
+	(autostart ai-gateway "$LOG/ai-gateway.log" "$AI_GATEWAY_PY" "$ROOT/ai-backend/gateway/gateway.py") &
+	AI_GATEWAY_PID=$!
+fi
+
 (autostart account-grpc "$LOG/account-grpc.log"      "$BUILD/account-grpc") &
 ACCOUNT_PID=$!
 
@@ -420,6 +437,9 @@ SERVICES=(account-grpc friends-nex relay-admin account-proxy mk8-authentication 
 	swapdoodle badge-arcade-authentication badge-arcade-secure disney-infinity-3 discord-bot)
 if [ -n "$AI_BACKEND_PID" ]; then
 	SERVICES+=(ai-backend)
+fi
+if [ -n "$AI_GATEWAY_PID" ]; then
+	SERVICES+=(ai-gateway)
 fi
 if [ -n "$POT_PROVIDER_PID" ]; then
 	SERVICES+=(pot-provider)

@@ -1235,7 +1235,7 @@ async def leavevc(interaction: discord.Interaction):
 # of blocking until the current song happens to end.
 # ──────────────────────────────────────────────
 
-OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
+AI_GATEWAY_URL = os.environ.get("AI_GATEWAY_URL", "http://127.0.0.1:11500")  # ai-backend/gateway/gateway.py - routes to local Ollama or a remote model by name
 # qwen3 (unlike qwen2.5) supports an on/off "thinking" pass before answering,
 # which helps it follow the SEARCH/SONG/TALK/SKIP/SEEK/VOLUME formats more
 # reliably - REVIVETENDO_RADIO_THINK picks a fast ("low") budget for that by
@@ -1434,23 +1434,27 @@ async def _ollama_chat(
     messages: list[dict], tools: list[dict] | None = None, think: str | None = RADIO_THINK,
     timeout: float = 120.0, model: str = RADIO_MODEL,
 ) -> dict:
-    """Calls Ollama's /api/chat - the endpoint that actually supports tool
-    calls - and returns the raw assistant message dict (content, and
-    tool_calls if the model used one)."""
-    payload = {"model": model, "messages": messages, "stream": False}
+    """Calls the ai-backend gateway's OpenAI-compatible /v1/chat/completions
+    (which itself routes to local Ollama or a configured remote provider,
+    by model name - see ai-backend/gateway/gateway.py) and returns the raw
+    assistant message dict (content, and tool_calls if the model used one,
+    with each tool_calls[].function.arguments as a JSON string, per the
+    OpenAI shape)."""
+    payload = {"model": model, "messages": messages, "stream": False, "timeout": timeout}
     if tools:
         payload["tools"] = tools
     if think and think != "off":
         payload["think"] = think
     async with ClientSession() as session:
         async with session.post(
-            f"{OLLAMA_URL}/api/chat",
+            f"{AI_GATEWAY_URL}/v1/chat/completions",
             json=payload,
             timeout=aiohttp.ClientTimeout(total=timeout),
         ) as resp:
             resp.raise_for_status()
             data = await resp.json()
-            return data.get("message") or {}
+            choices = data.get("choices") or []
+            return choices[0].get("message") if choices else {}
 
 
 _RADIO_BASE_TOOLS = [
@@ -1625,7 +1629,14 @@ async def _run_radio_tools(
     for call in tool_calls:
         fn = call.get("function", {})
         name = fn.get("name")
-        args = fn.get("arguments") or {}
+        raw_args = fn.get("arguments") or {}
+        if isinstance(raw_args, str):  # OpenAI shape: arguments is a JSON-encoded string
+            try:
+                args = json.loads(raw_args) if raw_args else {}
+            except json.JSONDecodeError:
+                args = {}
+        else:
+            args = raw_args
         failed = False
         try:
             if name == "set_channel_status":
@@ -1699,7 +1710,7 @@ async def _run_radio_tools(
             except Exception as e:
                 print(f"[bot] radio: activity-log of tool failure failed: {e}", flush=True)
 
-        results.append({"role": "tool", "content": content})
+        results.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": content})
     return results
 
 
