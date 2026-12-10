@@ -2505,8 +2505,38 @@ _YOUTUBE_URL_RE = re.compile(
     re.IGNORECASE,
 )
 
+_YOUTUBE_DATA_API_KEY = os.environ.get("YOUTUBE_DATA_API_KEY")
 
-def _extract_youtube_audio(query: str) -> dict:
+
+async def _resolve_song_url(query: str) -> str:
+    """Turns a plain-text song request into a real YouTube watch URL via
+    the official Data API v3 (a static API key, no session/cookie to go
+    stale) - so it can go through _extract_youtube_audio's direct-link
+    path (OAuth2, actually working) instead of yt-dlp's own ytsearch1,
+    which hits the exact same WEB-client mismatch as the old direct-link
+    bug but has no player_skip/player_client escape hatch at all. Returns
+    the original query unchanged (letting _extract_youtube_audio fall back
+    to ytsearch1+cookies) if there's no key configured, the lookup fails,
+    or nothing matched - this is a resolution step, not a hard dependency."""
+    if not _YOUTUBE_DATA_API_KEY or _YOUTUBE_URL_RE.match(query.strip()):
+        return query
+    try:
+        async with ClientSession() as session:
+            async with session.get(
+                "https://www.googleapis.com/youtube/v3/search",
+                params={"part": "snippet", "type": "video", "maxResults": 1, "q": query, "key": _YOUTUBE_DATA_API_KEY},
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as resp:
+                data = await resp.json()
+        video_id = data.get("items", [{}])[0].get("id", {}).get("videoId")
+        if video_id:
+            return f"https://www.youtube.com/watch?v={video_id}"
+    except Exception as e:
+        print(f"[bot] radio: YouTube Data API search failed for {query!r}: {e}", flush=True)
+    return query
+
+
+def _extract_youtube_audio(query: str, display_name: str | None = None) -> dict:
     # A real YouTube link resolves directly instead of going through
     # ytsearch1, which would otherwise treat the URL itself as a search
     # string and could return something unrelated entirely.
@@ -2530,7 +2560,7 @@ def _extract_youtube_audio(query: str) -> dict:
     # fetching the bare URL without them just hangs/retries forever with no
     # error, so the headers have to ride along with the stream URL.
     return {
-        "title": title or query,
+        "title": title or display_name or query,
         "url": info["url"],
         "webpage_url": info.get("webpage_url", ""),
         "http_headers": dict(info.get("http_headers") or {}),
@@ -2686,8 +2716,9 @@ async def _action_to_queue_item(action) -> dict | None:
         return {"kind": "break", "seconds": action[1], "reason": action[2] if len(action) > 2 else "(unknown)"}
 
     _, song, reason = action
+    resolved_song = await _resolve_song_url(song)
     try:
-        info = await asyncio.to_thread(_extract_youtube_audio, song)
+        info = await asyncio.to_thread(_extract_youtube_audio, resolved_song, song)
     except Exception as e:
         print(f"[bot] radio: yt-dlp lookup failed for {song!r}: {e}", flush=True)
         return None
