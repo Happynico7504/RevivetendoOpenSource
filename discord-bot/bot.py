@@ -13,6 +13,8 @@ import secrets
 import tempfile
 import threading
 import time as _time
+import urllib.parse
+import urllib.request
 import wave
 from datetime import datetime, time, timedelta, timezone
 
@@ -1440,13 +1442,45 @@ def _youtube_oauth_ready() -> bool:
 def _ytdl_opts() -> dict:
     """_YTDL_OPTS, with oauth2 login swapped in instead of cookies when
     it's ready - evaluated per-call so a login fixed (or broken) after
-    startup takes effect without a bot restart."""
+    startup takes effect without a bot restart.
+
+    OAuth2 also needs its own extractor-args: the plugin's token is for
+    Google's TV/device-flow client, but yt-dlp's normal "next"/initial-data
+    API call declares clientName=WEB regardless - YouTube now validates
+    those have to match and 400s ("Request contains an invalid argument")
+    otherwise. player_skip=webpage,initial_data skips that mismatched call
+    entirely; player_client=tv_embedded is the one client combination
+    confirmed (by hand) to actually return playable formats afterwards.
+    The tradeoff: tv_embedded's player response has no title/metadata, so
+    _extract_youtube_audio fixes that up separately via YouTube's public
+    oembed endpoint, which needs no auth at all."""
     opts = dict(_YTDL_OPTS)
     if _youtube_oauth_ready():
         opts.pop("cookiefile", None)
         opts["username"] = "oauth2"
         opts["password"] = ""
+        opts["extractor_args"] = {"youtube": {"player_skip": ["webpage", "initial_data"], "player_client": ["tv_embedded"]}}
     return opts
+
+
+def _oembed_title(video_url: str) -> str | None:
+    """Looks up a YouTube video's real title via the public, unauthenticated
+    oembed endpoint - used to fix up titles lost to the oauth2 player_skip
+    workaround above, which never fetches anything that would normally
+    carry one. Best-effort: returns None on any failure."""
+    try:
+        query = urllib.parse.urlencode({"url": video_url, "format": "json"})
+        req = urllib.request.Request(
+            f"https://www.youtube.com/oembed?{query}",
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.load(resp)
+        title = data.get("title")
+        return title if isinstance(title, str) and title.strip() else None
+    except Exception as e:
+        print(f"[bot] radio: oembed title lookup failed: {e}", flush=True)
+        return None
 
 
 async def _trigger_youtube_oauth_refresh() -> str:
@@ -2477,12 +2511,18 @@ def _extract_youtube_audio(query: str) -> dict:
         if not entries:
             raise RuntimeError(f"no YouTube results for {query!r}")
         info = entries[0]
+    title = info.get("title")
+    # The oauth2 player_skip workaround above never fetches anything that
+    # would carry a real title - fix it up via oembed instead of settling
+    # for yt-dlp's generic "<extractor> video #<id>" placeholder.
+    if not title or title.startswith("youtube+oauth2 video #") or title == "youtube video":
+        title = _oembed_title(info.get("webpage_url") or target) or title
     # googlevideo.com URLs are only served to requests carrying the same
     # headers (User-Agent above all) yt-dlp used to obtain them - ffmpeg
     # fetching the bare URL without them just hangs/retries forever with no
     # error, so the headers have to ride along with the stream URL.
     return {
-        "title": info.get("title") or query,
+        "title": title or query,
         "url": info["url"],
         "webpage_url": info.get("webpage_url", ""),
         "http_headers": dict(info.get("http_headers") or {}),

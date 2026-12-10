@@ -413,6 +413,15 @@ fi
 DISCORD_BOT_PY="$ROOT/discord-bot/.venv/bin/python3"
 [ -x "$DISCORD_BOT_PY" ] || DISCORD_BOT_PY=python3
 
+# yt-dlp (used by /revivetendo_radio) needs Node >=22 for its JS challenge
+# solver; the system's node is older, so a standalone newer Node (see
+# discord-bot/node-runtime/, no root needed to install) goes first on PATH
+# for this process (and youtube-oauth below, which runs real lookups of
+# its own now too) if present.
+DISCORD_BOT_NODE_BIN="$ROOT/discord-bot/node-runtime/bin"
+DISCORD_BOT_PATH="$PATH"
+[ -d "$DISCORD_BOT_NODE_BIN" ] && DISCORD_BOT_PATH="$DISCORD_BOT_NODE_BIN:$PATH"
+
 # youtube-oauth: keeps /revivetendo_radio's YouTube OAuth2 login (the
 # yt-dlp-youtube-oauth2 plugin) valid, as an alternative to the brittle
 # exported-browser-cookies auth (YTDLP_COOKIES_FILE) - see
@@ -426,17 +435,9 @@ DISCORD_BOT_PY="$ROOT/discord-bot/.venv/bin/python3"
 YOUTUBE_OAUTH_PID=""
 YOUTUBE_OAUTH_MAIN="$ROOT/ai-backend/youtube-oauth/refresh_youtube_oauth.py"
 if [ -f "$YOUTUBE_OAUTH_MAIN" ]; then
-	(autostart youtube-oauth "$LOG/youtube-oauth.log" "$DISCORD_BOT_PY" "$YOUTUBE_OAUTH_MAIN") &
+	(autostart youtube-oauth "$LOG/youtube-oauth.log" env PATH="$DISCORD_BOT_PATH" "$DISCORD_BOT_PY" "$YOUTUBE_OAUTH_MAIN") &
 	YOUTUBE_OAUTH_PID=$!
 fi
-
-# yt-dlp (used by /revivetendo_radio) needs Node >=22 for its JS challenge
-# solver; the system's node is older, so a standalone newer Node (see
-# discord-bot/node-runtime/, no root needed to install) goes first on PATH
-# for this process only if present.
-DISCORD_BOT_NODE_BIN="$ROOT/discord-bot/node-runtime/bin"
-DISCORD_BOT_PATH="$PATH"
-[ -d "$DISCORD_BOT_NODE_BIN" ] && DISCORD_BOT_PATH="$DISCORD_BOT_NODE_BIN:$PATH"
 (autostart discord-bot "$LOG/discord-bot.log" env PATH="$DISCORD_BOT_PATH" "$DISCORD_BOT_PY" "$ROOT/discord-bot/bot.py") &
 BOT_PID=$!
 

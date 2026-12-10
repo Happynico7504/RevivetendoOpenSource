@@ -161,6 +161,20 @@ _YTDL_OPTS = {
     "no_warnings": True,
     "username": "oauth2",
     "password": "",
+    # The plugin's token is for Google's TV/device-flow client, but yt-dlp's
+    # normal "next"/initial-data API call declares clientName=WEB regardless
+    # of auth method - YouTube now 400s on that mismatch ("Request contains
+    # an invalid argument"). Skipping that call and using tv_embedded for
+    # the actual player/format lookup is the one combination confirmed (by
+    # hand) to get real playable formats back under this OAuth2 token - see
+    # bot.py's _ytdl_opts, which needs the exact same extractor-args for
+    # its own real lookups to work, not just this probe.
+    "extractor_args": {"youtube": {"player_skip": ["webpage", "initial_data"], "player_client": ["tv_embedded"]}},
+    # yt-dlp needs to solve a JS signature challenge to get real stream
+    # URLs back at all - see start.sh's node-runtime/ PATH prepend, which
+    # this service now also gets (it didn't before, since this extractor
+    # call never used to need real formats, just a login).
+    "js_runtimes": {"node": {}},
 }
 
 
