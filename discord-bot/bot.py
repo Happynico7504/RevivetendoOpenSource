@@ -1439,7 +1439,7 @@ def _youtube_oauth_ready() -> bool:
     return (_time.time() - checked_at) < _YOUTUBE_OAUTH_CHECK_INTERVAL * 2
 
 
-def _ytdl_opts() -> dict:
+def _ytdl_opts(direct_link: bool) -> dict:
     """_YTDL_OPTS, with oauth2 login swapped in instead of cookies when
     it's ready - evaluated per-call so a login fixed (or broken) after
     startup takes effect without a bot restart.
@@ -1453,9 +1453,16 @@ def _ytdl_opts() -> dict:
     confirmed (by hand) to actually return playable formats afterwards.
     The tradeoff: tv_embedded's player response has no title/metadata, so
     _extract_youtube_audio fixes that up separately via YouTube's public
-    oembed endpoint, which needs no auth at all."""
+    oembed endpoint, which needs no auth at all.
+
+    direct_link must be False for a ytsearch1:-wrapped query - YouTube's
+    search API call has the exact same WEB-client mismatch and no
+    player_skip/player_client escape hatch (default_client='web' is
+    hardcoded in yt-dlp with no extractor-arg override, confirmed by hand
+    trying android/mweb too), so OAuth2 only actually works for a direct
+    YouTube URL right now. Cookies stay in charge of every search lookup."""
     opts = dict(_YTDL_OPTS)
-    if _youtube_oauth_ready():
+    if direct_link and _youtube_oauth_ready():
         opts.pop("cookiefile", None)
         opts["username"] = "oauth2"
         opts["password"] = ""
@@ -2503,8 +2510,9 @@ def _extract_youtube_audio(query: str) -> dict:
     # A real YouTube link resolves directly instead of going through
     # ytsearch1, which would otherwise treat the URL itself as a search
     # string and could return something unrelated entirely.
-    target = query if _YOUTUBE_URL_RE.match(query.strip()) else f"ytsearch1:{query}"
-    with yt_dlp.YoutubeDL(_ytdl_opts()) as ytdl:
+    is_direct_link = bool(_YOUTUBE_URL_RE.match(query.strip()))
+    target = query if is_direct_link else f"ytsearch1:{query}"
+    with yt_dlp.YoutubeDL(_ytdl_opts(is_direct_link)) as ytdl:
         info = ytdl.extract_info(target, download=False)
     if "entries" in info:
         entries = [e for e in (info.get("entries") or []) if e]
