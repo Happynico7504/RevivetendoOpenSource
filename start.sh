@@ -423,8 +423,9 @@ DISCORD_BOT_PATH="$PATH"
 [ -d "$DISCORD_BOT_NODE_BIN" ] && DISCORD_BOT_PATH="$DISCORD_BOT_NODE_BIN:$PATH"
 
 # youtube-oauth: keeps /revivetendo_radio's YouTube OAuth2 login (the
-# yt-dlp-youtube-oauth2 plugin) valid, as an alternative to the brittle
-# exported-browser-cookies auth (YTDLP_COOKIES_FILE) - see
+# yt-dlp-youtube-oauth2 plugin) valid - the bot's sole auth for YouTube
+# lookups now (the old exported-browser-cookies fallback was removed, it
+# went stale every ~30 minutes and needed manual re-exporting). See
 # ai-backend/youtube-oauth/refresh_youtube_oauth.py for the full story,
 # including the two bugs patched there against yt-dlp 2026.12.06's plugin.
 # Uses discord-bot's venv since that's where yt_dlp + the plugin are

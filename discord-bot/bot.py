@@ -1404,17 +1404,15 @@ _YTDL_OPTS = {
     "js_runtimes": {"node": {}},
 }
 # YouTube also blocks this VPS's datacenter IP with "Sign in to confirm you're
-# not a bot" on plain requests. Two logins can fix that: exported browser
-# cookies (YTDLP_COOKIES_FILE, below - works but goes stale whenever that
-# browser session does), or the youtube-oauth service's OAuth2 login (see
-# ai-backend/youtube-oauth/), checked fresh on every lookup below since it
-# can change (go stale, get fixed by /revivetendo_radio's
-# refresh_youtube_login tool, or a human completing a fresh device-code
-# login) without a bot restart. OAuth2 is preferred when its last known
-# check was ok and recent; cookies are the fallback otherwise.
-_YTDLP_COOKIES_FILE = os.environ.get("YTDLP_COOKIES_FILE")
-if _YTDLP_COOKIES_FILE and os.path.isfile(_YTDLP_COOKIES_FILE):
-    _YTDL_OPTS["cookiefile"] = _YTDLP_COOKIES_FILE
+# not a bot" on plain requests - the youtube-oauth service's OAuth2 login
+# (see ai-backend/youtube-oauth/) is what gets past that, checked fresh on
+# every lookup below since it can change (go stale, get fixed by
+# /revivetendo_radio's refresh_youtube_login tool, or a human completing a
+# fresh device-code login) without a bot restart. There's no cookie-based
+# fallback anymore - exported browser cookies went stale every ~30 minutes
+# and needed manually re-exporting, which wasn't sustainable; a lookup
+# without a ready OAuth2 login just fails and gets skipped like any other
+# failed pick (see _action_to_queue_item).
 
 _YOUTUBE_OAUTH_STATUS_FILE = os.environ.get("YOUTUBE_OAUTH_STATUS_FILE", "/nico-pretendo-bridge/run/youtube-oauth-status.json")
 _YOUTUBE_OAUTH_TRIGGER_FILE = os.environ.get("YOUTUBE_OAUTH_TRIGGER_FILE", "/nico-pretendo-bridge/run/requests/youtube-oauth-refresh-now")
@@ -1435,8 +1433,8 @@ def _youtube_oauth_status() -> dict:
 def _youtube_oauth_ready() -> bool:
     """True only if the service's last check was ok AND recent enough that
     its cached token is unlikely to have silently gone stale since - a
-    stale/absent status is treated the same as "not ready" so lookups
-    fall back to cookies instead of risking the oauth2 plugin's own
+    stale/absent status is treated the same as "not ready" so a lookup
+    fails and gets skipped instead of risking the oauth2 plugin's own
     blocking device-code re-auth flow inline in a song pick."""
     status = _youtube_oauth_status()
     if not status.get("ok"):
@@ -1448,9 +1446,12 @@ def _youtube_oauth_ready() -> bool:
 
 
 def _ytdl_opts(direct_link: bool) -> dict:
-    """_YTDL_OPTS, with oauth2 login swapped in instead of cookies when
-    it's ready - evaluated per-call so a login fixed (or broken) after
-    startup takes effect without a bot restart.
+    """_YTDL_OPTS, with oauth2 login swapped in when it's ready - evaluated
+    per-call so a login fixed (or broken) after startup takes effect
+    without a bot restart. Without a ready login, this returns plain
+    options with no auth at all, which will hit YouTube's bot-check wall
+    on this VPS's IP - that's expected; the caller treats the resulting
+    failure like any other failed lookup and skips the pick.
 
     OAuth2 also needs its own extractor-args: the plugin's token is for
     Google's TV/device-flow client, but yt-dlp's normal "next"/initial-data
@@ -1468,10 +1469,11 @@ def _ytdl_opts(direct_link: bool) -> dict:
     player_skip/player_client escape hatch (default_client='web' is
     hardcoded in yt-dlp with no extractor-arg override, confirmed by hand
     trying android/mweb too), so OAuth2 only actually works for a direct
-    YouTube URL right now. Cookies stay in charge of every search lookup."""
+    YouTube URL. A search query only ever reaches yt-dlp at all as a last
+    resort when the YouTube Data API v3 resolution (_resolve_song_url)
+    couldn't run or errored - see its docstring."""
     opts = dict(_YTDL_OPTS)
     if direct_link and _youtube_oauth_ready():
-        opts.pop("cookiefile", None)
         opts["username"] = "oauth2"
         opts["password"] = ""
         opts["extractor_args"] = {"youtube": {"player_skip": ["webpage", "initial_data"], "player_client": ["tv_embedded"]}}
@@ -2575,11 +2577,12 @@ async def _resolve_song_url(query: str) -> str | None:
     which hits the exact same WEB-client mismatch as the old direct-link
     bug but has no player_skip/player_client escape hatch at all. Returns
     the original query unchanged (letting _extract_youtube_audio fall back
-    to ytsearch1+cookies - worth trying since this case is transient/no
-    better option exists) if there's no key configured or the API call
-    itself failed. Returns None (no fallback - nothing to retry with,
-    and ytsearch1 would just hit the same broken path for no gain) if the
-    Data API explicitly found no matching video for the query."""
+    to a last-resort, no-auth ytsearch1 attempt - likely to fail too, but
+    worth trying since this case is transient/no better option exists) if
+    there's no key configured or the API call itself failed. Returns None
+    (no fallback - nothing to retry with, and ytsearch1 would just hit the
+    same broken path for no gain) if the Data API explicitly found no
+    matching video for the query."""
     if not _YOUTUBE_DATA_API_KEY or _YOUTUBE_URL_RE.match(query.strip()):
         return query
     try:
