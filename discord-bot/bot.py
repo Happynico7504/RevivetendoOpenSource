@@ -2568,12 +2568,12 @@ _YOUTUBE_URL_RE = re.compile(
 
 _YOUTUBE_DATA_API_KEY = os.environ.get("YOUTUBE_DATA_API_KEY")
 
-_SONG_URL_CACHE: dict[str, str | None] = {}  # normalized query -> resolved URL, or None for a confirmed no-match
-_SONG_URL_CACHE_MAX = 1000  # same songs get picked repeatedly - cache hits don't cost a search unit; capped so this can't grow unbounded over a long-running process
+_SONG_URL_CACHE_TTL = 14 * 86400  # seconds - shared Redis, so this survives restarts too
+_SONG_URL_NO_MATCH = "\x00no-match\x00"  # sentinel stored for a confirmed no-match; Redis can't store None itself
 
 
 def _song_cache_key(query: str) -> str:
-    return re.sub(r"\s+", " ", query.strip().lower())
+    return "radio:song_url:" + re.sub(r"\s+", " ", query.strip().lower())
 
 
 async def _resolve_song_url(query: str) -> str | None:
@@ -2591,16 +2591,19 @@ async def _resolve_song_url(query: str) -> str | None:
     same broken path for no gain) if the Data API explicitly found no
     matching video for the query.
 
-    A successful match or a confirmed no-match is cached (by normalized
-    query text) so picking the same song again later - which happens a
-    lot, the same artists/tracks keep coming up - doesn't spend another
+    A successful match or a confirmed no-match is cached in the shared
+    Redis instance for 14 days (by normalized query text) so picking the
+    same song again later - which happens a lot, the same artists/tracks
+    keep coming up, and across restarts too - doesn't spend another
     search unit against the API's daily quota. A quota/API error isn't
     cached since it's transient and might succeed again shortly."""
     if _YOUTUBE_URL_RE.match(query.strip()):
         return query
     cache_key = _song_cache_key(query)
-    if cache_key in _SONG_URL_CACHE:
-        return _SONG_URL_CACHE[cache_key]
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        cached = cached.decode() if isinstance(cached, bytes) else cached
+        return None if cached == _SONG_URL_NO_MATCH else cached
     if not _YOUTUBE_DATA_API_KEY:
         return query
     try:
@@ -2619,9 +2622,7 @@ async def _resolve_song_url(query: str) -> str | None:
         result = f"https://www.youtube.com/watch?v={video_id}" if video_id else None
         if result is None:
             print(f"[bot] radio: YouTube Data API found no results for {query!r}, skipping", flush=True)
-        if len(_SONG_URL_CACHE) >= _SONG_URL_CACHE_MAX:
-            _SONG_URL_CACHE.clear()
-        _SONG_URL_CACHE[cache_key] = result
+        _cache_set(cache_key, result or _SONG_URL_NO_MATCH, _SONG_URL_CACHE_TTL)
         return result
     except Exception as e:
         print(f"[bot] radio: YouTube Data API search failed for {query!r}: {e}", flush=True)
