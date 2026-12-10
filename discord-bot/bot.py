@@ -220,7 +220,7 @@ def _now():
 def _current_time_line() -> str:
     now = _now()
     berlin = now.astimezone(ZoneInfo("Europe/Berlin"))
-    return f"{now.strftime('%H:%M UTC, %A %Y-%m-%d')} (most listeners/the project are on German time - that's {berlin.strftime('%H:%M %Z')} right now)"
+    return f"{now.strftime('%H:%M:%S UTC, %A %Y-%m-%d')} (the server/project is physically based in Germany - that's {berlin.strftime('%H:%M:%S %Z')} there right now - but listeners are worldwide, so don't assume everyone's on German time)"
 
 async def _mod_log(embed: discord.Embed):
     if MOD_LOG_ID and (ch := bot.get_channel(MOD_LOG_ID)):
