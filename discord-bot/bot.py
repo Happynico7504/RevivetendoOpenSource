@@ -2754,7 +2754,7 @@ async def _refresh_radio_research(session: "_RadioSession"):
         session.research_notes = snippets[:4]
 
 
-_RADIO_INTERJECT_INTERVAL = 240.0  # don't even consider interjecting more often than this
+_RADIO_INTERJECT_INTERVAL = 90.0  # don't even consider interjecting more often than this
 _RADIO_INTERJECT_PROMPT = """You are Rosaradia, hosting "Revivetendo Radio" live. A song is currently playing. You can optionally break in over the music for a few seconds with a quick news flash, shoutout, or update - like a real radio host - without stopping the song.
 
 Worth actively checking get_voice_channel_members every so often even without a specific reason to - it tells you who's listening and what they're currently up to (a game, Spotify, a custom status), which can itself be worth a shoutout. If you spot someone who wasn't there last time you checked, a quick "hey, welcome in" introducing yourself as Rosaradia is a nice touch - don't force it every time though.
