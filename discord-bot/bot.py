@@ -1860,7 +1860,7 @@ _RADIO_BASE_TOOLS = [
         "type": "function",
         "function": {
             "name": "read_recent_chat",
-            "description": "Reads the most recent messages in the text channel - who sent each one, what they said, what they replied to (if anything), and any image/attachment/embed tags. Call this whenever you want to know what's currently being talked about, who's around, or need a real name for another tool - it's not handed to you automatically. Any [image: ...] tag you see is also attached directly for you to actually look at, not just the URL.",
+            "description": "Reads the most recent messages in the text channel - who sent each one, what they said, what they replied to (if anything), and any image/attachment/embed tags (as a URL/filename only - call describe_recent_images if you actually want to see what's in one). Call this whenever you want to know what's currently being talked about, who's around, or need a real name for another tool - it's not handed to you automatically.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1871,6 +1871,14 @@ _RADIO_BASE_TOOLS = [
                 },
                 "required": [],
             },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "describe_recent_images",
+            "description": "Actually looks at any images posted recently in the text channel (a separate vision pass, not automatic - images aren't shown to you otherwise) and describes what's in them. Only call this when an image genuinely seems worth reacting to (read_recent_chat will show you an [image: ...] tag first) - it costs an extra model call, so don't reach for it on every turn just in case.",
+            "parameters": {"type": "object", "properties": {}, "required": []},
         },
     },
     {
@@ -2053,7 +2061,7 @@ async def _explain_tool_failure(name: str, args: dict, content: str) -> str:
         "In ONE short, plain sentence, explain what went wrong and why, for a moderator reading a log - no apology, just the explanation."
     )
     try:
-        msg = await _ollama_chat([{"role": "user", "content": prompt}], think="off", timeout=30.0, model=RADIO_BACKGROUND_MODEL, background=True)
+        msg = await _ollama_chat([{"role": "user", "content": prompt}], think="low", timeout=30.0, model=RADIO_BACKGROUND_MODEL, background=True)
         explanation = (msg.get("content") or "").strip().splitlines()[0].strip()[:500]
         return explanation or "(model gave no explanation)"
     except Exception as e:
@@ -2216,6 +2224,8 @@ async def _run_radio_tools(
                 limit = max(1, min(50, int(limit))) if isinstance(limit, (int, float)) else 25
                 chat_log, _images = await _recent_chat_log(session.text_channel, limit=limit)
                 content = chat_log
+            elif name == "describe_recent_images":
+                content = await _describe_recent_images(session)
             elif name == "web_search":
                 query = str(args.get("query") or "").strip()
                 if not query:
@@ -2389,6 +2399,34 @@ async def _recent_chat_log(channel: discord.abc.Messageable, limit: int = 25) ->
     return ("\n".join(lines) if lines else "(no recent messages)"), images[-_RADIO_MAX_IMAGES:]
 
 
+async def _describe_recent_images(session: "_RadioSession") -> str:
+    """Looks at any images in the recent chat via a separate one-shot vision
+    call to the same remote Haiku model - split out from the main
+    pick/interject calls so those stay text-only (no vision tokens) on
+    every single turn; this only runs the vision pass when the host
+    actually decides it wants to look, via the describe_recent_images
+    tool."""
+    chat_log, image_urls = await _recent_chat_log(session.text_channel)
+    if not image_urls:
+        return "No images in the recent chat."
+    content = [
+        {"type": "text", "text": (
+            "Here's the recent text chat for context, followed by its images "
+            "(oldest first) - briefly describe what's actually in each one, "
+            "focusing on anything a radio host might want to react to or "
+            f"mention:\n\n{chat_log}"
+        )},
+    ] + [{"type": "image_url", "image_url": {"url": u}} for u in image_urls]
+    try:
+        reply = await _ollama_chat(
+            [{"role": "user", "content": content}], tools=None, think="low",
+            timeout=_RADIO_BACKGROUND_TIMEOUT, model=RADIO_FOREGROUND_MODEL, background=True,
+        )
+    except Exception as e:
+        return f"Couldn't look at the images: {e}"
+    return (reply.get("content") or "").strip()[:1000] or "Nothing worth describing came back."
+
+
 def _parse_radio_reply(reply: str):
     """Returns ("search", query) / ("song", song, reason) / ("talk", text), picking
     whichever label (SEARCH:/TALK:/SONG:) appears earliest, or None if unparseable."""
@@ -2421,7 +2459,7 @@ def _parse_radio_reply(reply: str):
 
 async def _decide_radio_action(
     session: "_RadioSession", history: list[str], request: str | None,
-    research_notes: list[str] | None = None, images: list[str] | None = None,
+    research_notes: list[str] | None = None,
 ):
     """Returns an action tuple, or None if the background call timed out -
     which is routine on this box under load and handled silently (just skip
@@ -2437,7 +2475,7 @@ async def _decide_radio_action(
 
     break_reason = "the planner model's reply couldn't be parsed into a valid action"
     try:
-        reply = await _chat_with_tools(prompt, _RADIO_PLANNER_TOOLS, session, think="off", timeout=_RADIO_BACKGROUND_TIMEOUT, model=RADIO_BACKGROUND_MODEL, background=True, images=images)
+        reply = await _chat_with_tools(prompt, _RADIO_PLANNER_TOOLS, session, think="low", timeout=_RADIO_BACKGROUND_TIMEOUT, model=RADIO_BACKGROUND_MODEL, background=True)
     except asyncio.TimeoutError:
         return None
     except Exception as e:
@@ -2458,7 +2496,7 @@ async def _decide_radio_action(
         try:
             reply = await _chat_with_tools(
                 _RADIO_PICK_WITH_RESULTS_PROMPT.format(query=query, results=results_text),
-                _RADIO_PLANNER_TOOLS, session, think="off", timeout=_RADIO_BACKGROUND_TIMEOUT, model=RADIO_BACKGROUND_MODEL, background=True,
+                _RADIO_PLANNER_TOOLS, session, think="low", timeout=_RADIO_BACKGROUND_TIMEOUT, model=RADIO_BACKGROUND_MODEL, background=True,
             )
         except asyncio.TimeoutError:
             return None
@@ -2805,7 +2843,6 @@ async def _maybe_interject(session: "_RadioSession", mixer: "_GuildMixer"):
     refreshes, so it never competes with queue-building for Ollama time."""
     if session.current_song_title is None or session.ducking:
         return
-    _, images = await _recent_chat_log(session.text_channel)
     research = "; ".join(session.research_notes) if session.research_notes else "(none yet)"
     recent_actions = "; ".join(session.recent_actions[-15:]) if session.recent_actions else "(none yet)"
     live_status = await _fetch_voice_status(session.vc.channel, session)
@@ -2813,7 +2850,7 @@ async def _maybe_interject(session: "_RadioSession", mixer: "_GuildMixer"):
         research=research, recent_actions=recent_actions, current_status=live_status or "(none set)",
     )
     try:
-        reply = await _chat_with_tools(prompt, _RADIO_BASE_TOOLS, session, think="off", timeout=_RADIO_BACKGROUND_TIMEOUT, model=RADIO_BACKGROUND_MODEL, background=True, images=images)
+        reply = await _chat_with_tools(prompt, _RADIO_BASE_TOOLS, session, think="low", timeout=_RADIO_BACKGROUND_TIMEOUT, model=RADIO_BACKGROUND_MODEL, background=True)
     except asyncio.TimeoutError:
         return
     except Exception as e:
@@ -2850,9 +2887,8 @@ async def _radio_planner_loop(session: "_RadioSession", mixer: "_GuildMixer"):
             request = session.pending_request
             if request:
                 session.pending_request = None
-                _, images = await _recent_chat_log(session.text_channel)
                 try:
-                    action = await _decide_radio_action(session, session.history, request, session.research_notes, images)
+                    action = await _decide_radio_action(session, session.history, request, session.research_notes)
                 except Exception as e:
                     print(f"[bot] radio: planner decide (request) failed: {e}", flush=True)
                     await asyncio.sleep(3)
@@ -2884,10 +2920,9 @@ async def _radio_planner_loop(session: "_RadioSession", mixer: "_GuildMixer"):
                     await asyncio.sleep(2)
                 continue
 
-            _, images = await _recent_chat_log(session.text_channel)
             queued_titles = session.history + [i["info"]["title"] for i in session.upcoming if i["kind"] == "song"]
             try:
-                action = await _decide_radio_action(session, queued_titles, None, session.research_notes, images)
+                action = await _decide_radio_action(session, queued_titles, None, session.research_notes)
             except Exception as e:
                 print(f"[bot] radio: planner decide failed: {e}", flush=True)
                 await asyncio.sleep(5)
@@ -3072,7 +3107,7 @@ async def _handle_live_request(
 
     try:
         reply = await _chat_with_tools(
-            prompt, _RADIO_LIVE_TOOLS, session, think="off", timeout=_RADIO_FOREGROUND_TIMEOUT, model=RADIO_FOREGROUND_MODEL,
+            prompt, _RADIO_LIVE_TOOLS, session, think="low", timeout=_RADIO_FOREGROUND_TIMEOUT, model=RADIO_FOREGROUND_MODEL,
             requester=requester, request_message=message,
         )
     except Exception as e:
