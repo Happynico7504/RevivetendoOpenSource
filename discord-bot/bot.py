@@ -17,6 +17,7 @@ import urllib.parse
 import urllib.request
 import wave
 from datetime import datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import discord
 from discord import app_commands
@@ -214,6 +215,12 @@ piper_voice = PiperVoice.load(os.path.join(os.path.dirname(__file__), "piper-voi
 
 def _now():
     return datetime.now(timezone.utc)
+
+
+def _current_time_line() -> str:
+    now = _now()
+    berlin = now.astimezone(ZoneInfo("Europe/Berlin"))
+    return f"{now.strftime('%H:%M UTC, %A %Y-%m-%d')} (most listeners/the project are on German time - that's {berlin.strftime('%H:%M %Z')} right now)"
 
 async def _mod_log(embed: discord.Embed):
     if MOD_LOG_ID and (ch := bot.get_channel(MOD_LOG_ID)):
@@ -1538,6 +1545,7 @@ Songs you've already played or already queued up (don't repeat these): {history}
 
 Your own last few actions, most recent last (for continuity - don't just repeat what you just did): {recent_actions}
 
+Current time: {current_time}
 Current voice channel status line: {current_status}
 
 Background research notes (from web searches you've already run in the background; may be empty or stale - use loosely, don't just read them out): {research}
@@ -1860,7 +1868,7 @@ _RADIO_BASE_TOOLS = [
         "type": "function",
         "function": {
             "name": "read_recent_chat",
-            "description": "Reads the most recent messages in the text channel - who sent each one, what they said, what they replied to (if anything), and any image/attachment/embed tags (as a URL/filename only - call describe_recent_images if you actually want to see what's in one). Call this whenever you want to know what's currently being talked about, who's around, or need a real name for another tool - it's not handed to you automatically.",
+            "description": "Reads the most recent messages in the text channel - the exact UTC time (to the second) each one was sent, who sent it, what they said, what they replied to (if anything), and any image/attachment/embed tags (as a URL/filename only - call describe_recent_images if you actually want to see what's in one). Call this whenever you want to know what's currently being talked about, who's around, or need a real name for another tool - it's not handed to you automatically.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -2391,7 +2399,8 @@ async def _recent_chat_log(channel: discord.abc.Messageable, limit: int = 25) ->
                 else:
                     reply_tag = " (replying to a deleted/unknown message)"
             kind = "bot" if msg.author.bot else "user"
-            lines.append(f"[{kind}] {msg.author.display_name}{reply_tag}: {text}")
+            stamp = msg.created_at.astimezone(timezone.utc).strftime("%H:%M:%S UTC")
+            lines.append(f"[{stamp}] [{kind}] {msg.author.display_name}{reply_tag}: {text}")
     except discord.HTTPException:
         pass
     lines.reverse()
@@ -2470,7 +2479,7 @@ async def _decide_radio_action(
     live_status = await _fetch_voice_status(session.vc.channel, session)
     prompt = _RADIO_PICK_PROMPT.format(
         history=", ".join(history[-10:]) or "(none yet)", request_line=request_line, research=research,
-        recent_actions=recent_actions, current_status=live_status or "(none set)",
+        recent_actions=recent_actions, current_status=live_status or "(none set)", current_time=_current_time_line(),
     )
 
     break_reason = "the planner model's reply couldn't be parsed into a valid action"
@@ -2825,6 +2834,7 @@ Background research notes you can draw on: {research}
 
 Your own last few actions, most recent last (for continuity - don't just repeat what you just did): {recent_actions}
 
+Current time: {current_time}
 Current voice channel status line: {current_status}
 
 Most of the time there's nothing worth interrupting the music for - silence is the right call far more often than not. Reply with EXACTLY ONE of:
@@ -2847,7 +2857,7 @@ async def _maybe_interject(session: "_RadioSession", mixer: "_GuildMixer"):
     recent_actions = "; ".join(session.recent_actions[-15:]) if session.recent_actions else "(none yet)"
     live_status = await _fetch_voice_status(session.vc.channel, session)
     prompt = _RADIO_INTERJECT_PROMPT.format(
-        research=research, recent_actions=recent_actions, current_status=live_status or "(none set)",
+        research=research, recent_actions=recent_actions, current_status=live_status or "(none set)", current_time=_current_time_line(),
     )
     try:
         reply = await _chat_with_tools(prompt, _RADIO_BASE_TOOLS, session, think="low", timeout=_RADIO_BACKGROUND_TIMEOUT, model=RADIO_BACKGROUND_MODEL, background=True)
@@ -3022,6 +3032,7 @@ Current volume: {volume}%
 
 Your own last few actions, most recent last (for continuity - don't just repeat what you just did): {recent_actions}
 
+Current time: {current_time}
 Current voice channel status line: {current_status}
 
 You also have set_channel_status/get_channel_status tools for the voice channel's visible status line (seen by the whole server, not just listeners in the VC) - call set_channel_status if the message is about the vibe/mood/what's showing, or if you just want to reflect something fun; it has to actually describe something different from the current one above, not repeat it. get_voice_channel_members is worth checking too, not just for names but for what people are currently up to (a game, Spotify, a custom status) - real context for the vibe. You also have get_user_notes/remember_user_note to recall or save things about {requester_name} (music taste, preferences, past requests) - use that exact name, it's their real Discord name; worth a quick check if it'd help personalize your reaction, and worth saving if they just told you something worth remembering. If this request itself is inappropriate (harassment, slurs, asking you to say something hateful, etc - check get_server_rules if unsure), use report_inappropriate_request instead of acting on it. Using a tool is optional and separate from the reply below - use one if it fits, then still give your reply.
@@ -3101,7 +3112,7 @@ async def _handle_live_request(
         trigger_line = f'{requester_name} just sent this message: "{message}"'
     prompt = _RADIO_LIVE_ACTION_PROMPT.format(
         message=message, current=current, volume=int(session.volume * 100),
-        recent_actions=recent_actions, current_status=live_status or "(none set)",
+        recent_actions=recent_actions, current_status=live_status or "(none set)", current_time=_current_time_line(),
         requester_name=requester_name, trigger_line=trigger_line,
     )
 
