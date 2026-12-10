@@ -1733,7 +1733,7 @@ _RADIO_BASE_TOOLS = [
         "type": "function",
         "function": {
             "name": "set_channel_status",
-            "description": "Sets the Discord voice channel's status line - short text visible to everyone in the server, even people not in the voice channel. Describes the CURRENT activity in the voice channel right now (what's playing, the vibe, what's going on) - not an announcement or a transcript of what you're saying. Check the current status (given to you above, or via get_channel_status) before setting a new one, so you're not just repeating it.",
+            "description": "Sets the Discord voice channel's status line - short text visible to everyone in the server, even people not in the voice channel. Describes the CURRENT activity in the voice channel right now (what's playing, the vibe, what's going on) - not an announcement or a transcript of what you're saying. ALWAYS call get_channel_status first, right before setting a new one - the one given to you above can be stale by the time you actually act, and a human (a mod, a listener) may have edited it in manually since you last set it. If it looks human-edited (doesn't read like your own past wording, has extra context you didn't add), work that detail into your new status instead of just overwriting it - only fully replace it if it's genuinely outdated/wrong. Never just repeat the current one verbatim.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -2093,7 +2093,8 @@ async def _run_radio_tools(
                 await _set_voice_status(session.vc.channel, status or None, session)
                 content = f"Status set to: {status!r}" if status else "Status cleared."
             elif name == "get_channel_status":
-                content = f"Current status: {session.current_status!r}" if session.current_status else "No status is set right now."
+                live_status = await _fetch_voice_status(session.vc.channel, session)
+                content = f"Current status: {live_status!r}" if live_status else "No status is set right now."
             elif name == "get_server_rules":
                 content = await _fetch_server_rules()
             elif name == "lookup_pnid":
@@ -2428,9 +2429,10 @@ async def _decide_radio_action(
     request_line = f'A listener asked for: "{request}"' if request else "No specific listener request right now - pick something fun."
     research = "; ".join(research_notes) if research_notes else "(none yet)"
     recent_actions = "; ".join(session.recent_actions[-15:]) if session.recent_actions else "(none yet)"
+    live_status = await _fetch_voice_status(session.vc.channel, session)
     prompt = _RADIO_PICK_PROMPT.format(
         history=", ".join(history[-10:]) or "(none yet)", request_line=request_line, research=research,
-        recent_actions=recent_actions, current_status=session.current_status or "(none set)",
+        recent_actions=recent_actions, current_status=live_status or "(none set)",
     )
 
     break_reason = "the planner model's reply couldn't be parsed into a valid action"
@@ -2626,6 +2628,26 @@ async def _set_voice_status(channel: discord.VoiceChannel, status: str | None, s
         print(f"[bot] radio: couldn't set voice channel status: {e}", flush=True)
 
 
+async def _fetch_voice_status(channel: discord.VoiceChannel, session: "_RadioSession | None" = None) -> str | None:
+    """Fetches the voice channel's REAL current status line from Discord -
+    discord.py has no cached attribute for this (nor an event for when it
+    changes), so session.current_status is only ever updated when the bot
+    itself sets it. Without this, the host would blindly overwrite a status
+    a human edited in manually (extra info added, a mod note, etc) since
+    its own cached idea of "current" would be stale. Keeps session in sync
+    as a side effect so other reads of session.current_status stay
+    accurate too. Falls back to the stale cache if the fetch fails."""
+    try:
+        data = await bot.http.get_channel(channel.id)
+        status = data.get("status")
+    except discord.HTTPException as e:
+        print(f"[bot] radio: couldn't fetch voice channel status: {e}", flush=True)
+        return session.current_status if session is not None else None
+    if session is not None:
+        session.current_status = status
+    return status
+
+
 async def _radio_say(session: "_RadioSession", mixer: "_GuildMixer", text: str):
     # Spoken via TTS below, not echoed to the text channel (use
     # send_channel_message for that) and not auto-pushed into the voice
@@ -2786,8 +2808,9 @@ async def _maybe_interject(session: "_RadioSession", mixer: "_GuildMixer"):
     _, images = await _recent_chat_log(session.text_channel)
     research = "; ".join(session.research_notes) if session.research_notes else "(none yet)"
     recent_actions = "; ".join(session.recent_actions[-15:]) if session.recent_actions else "(none yet)"
+    live_status = await _fetch_voice_status(session.vc.channel, session)
     prompt = _RADIO_INTERJECT_PROMPT.format(
-        research=research, recent_actions=recent_actions, current_status=session.current_status or "(none set)",
+        research=research, recent_actions=recent_actions, current_status=live_status or "(none set)",
     )
     try:
         reply = await _chat_with_tools(prompt, _RADIO_BASE_TOOLS, session, think="off", timeout=_RADIO_BACKGROUND_TIMEOUT, model=RADIO_BACKGROUND_MODEL, background=True, images=images)
@@ -3034,6 +3057,7 @@ async def _handle_live_request(
         current = "nothing is playing right now (between songs or mid-announcement)"
 
     recent_actions = "; ".join(session.recent_actions[-15:]) if session.recent_actions else "(none yet)"
+    live_status = await _fetch_voice_status(session.vc.channel, session)
     if self_triggered:
         requester_name = "whoever's around"
         trigger_line = f'A check-in timer you set earlier just fired with this reminder to yourself: "{message}"'
@@ -3042,7 +3066,7 @@ async def _handle_live_request(
         trigger_line = f'{requester_name} just sent this message: "{message}"'
     prompt = _RADIO_LIVE_ACTION_PROMPT.format(
         message=message, current=current, volume=int(session.volume * 100),
-        recent_actions=recent_actions, current_status=session.current_status or "(none set)",
+        recent_actions=recent_actions, current_status=live_status or "(none set)",
         requester_name=requester_name, trigger_line=trigger_line,
     )
 
