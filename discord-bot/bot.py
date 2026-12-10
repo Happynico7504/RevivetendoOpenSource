@@ -2593,6 +2593,9 @@ async def _resolve_song_url(query: str) -> str | None:
                 timeout=aiohttp.ClientTimeout(total=10),
             ) as resp:
                 data = await resp.json()
+        if "error" in data:
+            print(f"[bot] radio: YouTube Data API error for {query!r}: {data['error'].get('message', data['error'])}", flush=True)
+            return query
         items = data.get("items") or []
         video_id = items[0].get("id", {}).get("videoId") if items else None
         if video_id:
