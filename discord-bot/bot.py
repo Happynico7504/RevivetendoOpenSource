@@ -2567,7 +2567,7 @@ _YOUTUBE_URL_RE = re.compile(
 _YOUTUBE_DATA_API_KEY = os.environ.get("YOUTUBE_DATA_API_KEY")
 
 
-async def _resolve_song_url(query: str) -> str:
+async def _resolve_song_url(query: str) -> str | None:
     """Turns a plain-text song request into a real YouTube watch URL via
     the official Data API v3 (a static API key, no session/cookie to go
     stale) - so it can go through _extract_youtube_audio's direct-link
@@ -2575,8 +2575,11 @@ async def _resolve_song_url(query: str) -> str:
     which hits the exact same WEB-client mismatch as the old direct-link
     bug but has no player_skip/player_client escape hatch at all. Returns
     the original query unchanged (letting _extract_youtube_audio fall back
-    to ytsearch1+cookies) if there's no key configured, the lookup fails,
-    or nothing matched - this is a resolution step, not a hard dependency."""
+    to ytsearch1+cookies - worth trying since this case is transient/no
+    better option exists) if there's no key configured or the API call
+    itself failed. Returns None (no fallback - nothing to retry with,
+    and ytsearch1 would just hit the same broken path for no gain) if the
+    Data API explicitly found no matching video for the query."""
     if not _YOUTUBE_DATA_API_KEY or _YOUTUBE_URL_RE.match(query.strip()):
         return query
     try:
@@ -2591,11 +2594,11 @@ async def _resolve_song_url(query: str) -> str:
         video_id = items[0].get("id", {}).get("videoId") if items else None
         if video_id:
             return f"https://www.youtube.com/watch?v={video_id}"
-        else:
-            print(f"[bot] radio: YouTube Data API found no results for {query!r}, falling back to ytsearch1", flush=True)
+        print(f"[bot] radio: YouTube Data API found no results for {query!r}, skipping", flush=True)
+        return None
     except Exception as e:
         print(f"[bot] radio: YouTube Data API search failed for {query!r}: {e}", flush=True)
-    return query
+        return query
 
 
 def _extract_youtube_audio(query: str, display_name: str | None = None) -> dict:
@@ -2801,6 +2804,8 @@ async def _action_to_queue_item(action) -> dict | None:
     _, song, reason, *rest = action
     explicit_request = rest[0] if rest else False
     resolved_song = await _resolve_song_url(song)
+    if resolved_song is None:
+        return None
     try:
         info = await asyncio.to_thread(_extract_youtube_audio, resolved_song, song)
     except Exception as e:
