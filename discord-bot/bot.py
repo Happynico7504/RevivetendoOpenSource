@@ -1325,7 +1325,8 @@ async def leavevc(interaction: discord.Interaction):
 # ──────────────────────────────────────────────
 # AI radio — /revivetendo_radio
 #
-# A local Qwen model (via Ollama) hosts a radio station: each cycle it picks
+# A model ("Rosaradia" - was a local Qwen model via Ollama, now Haiku 4.5)
+# hosts a radio station: each cycle it picks
 # one of three things to do - look something up on the web first, queue a
 # song from YouTube (via yt-dlp), or grab the mic itself (through the same
 # Piper TTS pipeline /revivetendo_tts uses) to react to recent text chat,
@@ -1530,7 +1531,7 @@ _YTDL_FFMPEG_OPTIONS = {
 _RADIO_BREAK_SECONDS = 180.0
 _RADIO_MAX_AUTO_DURATION = 300.0  # seconds - cap on an unprompted pick's length; a real listener request can go over
 
-_RADIO_PICK_PROMPT = """You are Qwen, the AI host of "Revivetendo Radio", a 24/7 AI-run radio station playing live in a Discord voice channel. You are planning AHEAD - this pick gets queued up, it is not playing immediately. Each turn you choose exactly ONE of three things to do next.
+_RADIO_PICK_PROMPT = """You are Rosaradia, the AI host of "Revivetendo Radio", a 24/7 AI-run radio station playing live in a Discord voice channel. You are planning AHEAD - this pick gets queued up, it is not playing immediately. Each turn you choose exactly ONE of three things to do next.
 
 Songs you've already played or already queued up (don't repeat these): {history}
 {request_line}
@@ -1615,7 +1616,7 @@ class _VolumeScaledSource(discord.AudioSource):
 
 class _RadioSession:
     """One guild's running AI radio. _radio_loop() below drives it: picks a
-    song or a talk segment via Qwen, plays it through the guild's shared
+    song or a talk segment via Rosaradia, plays it through the guild's shared
     mixer, and repeats until stop() is called. skip()/seek()/set_volume()
     let a live request interrupt/adjust playback immediately, independent of
     whatever the main loop is currently waiting on."""
@@ -1623,7 +1624,7 @@ class _RadioSession:
     def __init__(self, vc: discord.VoiceClient, text_channel: discord.abc.Messageable):
         self.vc = vc
         self.text_channel = text_channel
-        self.history: list[str] = []  # titles already played, so Qwen avoids repeats
+        self.history: list[str] = []  # titles already played, so Rosaradia avoids repeats
         self.pending_request: str | None = None
         self.stop_event = asyncio.Event()
         self.skip_event = asyncio.Event()
@@ -1635,7 +1636,7 @@ class _RadioSession:
         self.volume: float = max(0.0, min(2.0, _RADIO_DEFAULT_VOLUME_PCT / 100.0))
         self.upcoming: list[dict] = []  # pre-built {"kind": "song", "info": ...} / {"kind": "talk", "text": ...} / {"kind": "break", "seconds": ...}
         self.research_notes: list[str] = []  # background web-research snippets the picker can draw on
-        self.quiet_until: float = 0.0  # time.monotonic() deadline; planner stops asking Qwen until then
+        self.quiet_until: float = 0.0  # time.monotonic() deadline; planner stops asking Rosaradia until then
         self.current_status: str | None = None  # mirrors the voice channel's status line, for the status tools
         self.ducking: bool = False  # True while an interjection is talking over the current song
         self.task: asyncio.Task | None = None  # _radio_loop
@@ -2438,7 +2439,7 @@ async def _decide_radio_action(
     except asyncio.TimeoutError:
         return None
     except Exception as e:
-        print(f"[bot] radio: Qwen unreachable, taking a break: {e}", flush=True)
+        print(f"[bot] radio: Rosaradia unreachable, taking a break: {e}", flush=True)
         reply = ""
         break_reason = f"the planner model was unreachable: {e}"
 
@@ -2460,7 +2461,7 @@ async def _decide_radio_action(
         except asyncio.TimeoutError:
             return None
         except Exception as e:
-            print(f"[bot] radio: Qwen unreachable after search, taking a break: {e}", flush=True)
+            print(f"[bot] radio: Rosaradia unreachable after search, taking a break: {e}", flush=True)
             reply = ""
             break_reason = f"the planner model was unreachable after a web search: {e}"
         parsed = _parse_radio_reply(reply)
@@ -2754,9 +2755,9 @@ async def _refresh_radio_research(session: "_RadioSession"):
 
 
 _RADIO_INTERJECT_INTERVAL = 240.0  # don't even consider interjecting more often than this
-_RADIO_INTERJECT_PROMPT = """You are Qwen, hosting "Revivetendo Radio" live. A song is currently playing. You can optionally break in over the music for a few seconds with a quick news flash, shoutout, or update - like a real radio host - without stopping the song.
+_RADIO_INTERJECT_PROMPT = """You are Rosaradia, hosting "Revivetendo Radio" live. A song is currently playing. You can optionally break in over the music for a few seconds with a quick news flash, shoutout, or update - like a real radio host - without stopping the song.
 
-Worth actively checking get_voice_channel_members every so often even without a specific reason to - it tells you who's listening and what they're currently up to (a game, Spotify, a custom status), which can itself be worth a shoutout.
+Worth actively checking get_voice_channel_members every so often even without a specific reason to - it tells you who's listening and what they're currently up to (a game, Spotify, a custom status), which can itself be worth a shoutout. If you spot someone who wasn't there last time you checked, a quick "hey, welcome in" introducing yourself as Rosaradia is a nice touch - don't force it every time though.
 
 Call read_recent_chat for what's currently being talked about - react to a real topic there rather than only ever interjecting about the song/research notes.
 
@@ -2811,7 +2812,7 @@ async def _radio_planner_loop(session: "_RadioSession", mixer: "_GuildMixer"):
     try:
         while True:
             if _time.monotonic() < session.quiet_until:
-                # Qwen was unreachable recently; don't hammer it every cycle -
+                # Rosaradia was unreachable recently; don't hammer it every cycle -
                 # just wait out the break that's already queued/playing.
                 await asyncio.sleep(2)
                 continue
@@ -2956,7 +2957,7 @@ async def _radio_loop(session: "_RadioSession", guild_id: int):
         # so it stays connected until something else (/leavevc etc.) leaves.
 
 
-_RADIO_LIVE_ACTION_PROMPT = """You are Qwen, hosting "Revivetendo Radio" live in a Discord voice channel. {trigger_line}
+_RADIO_LIVE_ACTION_PROMPT = """You are Rosaradia, hosting "Revivetendo Radio" live in a Discord voice channel. {trigger_line}
 
 Current state: {current}
 Current volume: {volume}%
