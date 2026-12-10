@@ -1528,6 +1528,7 @@ _YTDL_FFMPEG_OPTIONS = {
 }
 
 _RADIO_BREAK_SECONDS = 180.0
+_RADIO_MAX_AUTO_DURATION = 300.0  # seconds - cap on an unprompted pick's length; a real listener request can go over
 
 _RADIO_PICK_PROMPT = """You are Qwen, the AI host of "Revivetendo Radio", a 24/7 AI-run radio station playing live in a Discord voice channel. You are planning AHEAD - this pick gets queued up, it is not playing immediately. Each turn you choose exactly ONE of three things to do next.
 
@@ -1554,6 +1555,8 @@ REASON: <one short, fun sentence about why you picked it - plain speech only, no
 TALK: <something to say out loud on air right now instead of playing a song - react to the chat, read a message out, make an announcement, or gently moderate - 1-3 sentences, spoken style, plain speech only, no emoji/markdown, it gets read aloud by TTS>
 
 Default to SONG. Only pick TALK when there's something genuinely worth saying (a real request to react to, actual moderation, a fun observation) - if nothing comes to mind, just play music instead of talking for the sake of it.
+
+Keep your own unprompted picks around normal song length - under about 5 minutes. Full albums, hour-long mixes, extended loops, and other long-form stuff are fine ONLY when a listener actually asked for that specific thing - never pick something that long just because it sounded good. Picks over 5 minutes that weren't actually requested get silently skipped, so you'd just be wasting the pick.
 
 Vary your REASON/TALK wording every time - don't reuse the same sentence (or near-identical one) you've used for a previous pick or request, even for a similar song or situation.
 """
@@ -2467,6 +2470,12 @@ async def _decide_radio_action(
             print(f"[bot] radio: planner reply unparseable, raw text: {reply!r}", flush=True)
         return ("break", _RADIO_BREAK_SECONDS, break_reason)
 
+    if parsed[0] == "song":
+        # Tags whether this pick came from an actual listener ask (vs. an
+        # autonomous pick) - _action_to_queue_item uses it to decide whether
+        # the long-video cap below even applies.
+        parsed = (*parsed, request is not None)
+
     return parsed
 
 
@@ -2564,6 +2573,7 @@ def _extract_youtube_audio(query: str, display_name: str | None = None) -> dict:
         "url": info["url"],
         "webpage_url": info.get("webpage_url", ""),
         "http_headers": dict(info.get("http_headers") or {}),
+        "duration": info.get("duration"),
     }
 
 
@@ -2715,12 +2725,17 @@ async def _action_to_queue_item(action) -> dict | None:
     if action[0] == "break":
         return {"kind": "break", "seconds": action[1], "reason": action[2] if len(action) > 2 else "(unknown)"}
 
-    _, song, reason = action
+    _, song, reason, *rest = action
+    explicit_request = rest[0] if rest else False
     resolved_song = await _resolve_song_url(song)
     try:
         info = await asyncio.to_thread(_extract_youtube_audio, resolved_song, song)
     except Exception as e:
         print(f"[bot] radio: yt-dlp lookup failed for {song!r}: {e}", flush=True)
+        return None
+    duration = info.get("duration")
+    if duration and duration > _RADIO_MAX_AUTO_DURATION and not explicit_request:
+        print(f"[bot] radio: skipping {song!r} - {int(duration)}s is over the {_RADIO_MAX_AUTO_DURATION}s cap for an unprompted pick", flush=True)
         return None
     return {"kind": "song", "info": info, "reason": reason}
 
