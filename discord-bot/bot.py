@@ -2568,6 +2568,13 @@ _YOUTUBE_URL_RE = re.compile(
 
 _YOUTUBE_DATA_API_KEY = os.environ.get("YOUTUBE_DATA_API_KEY")
 
+_SONG_URL_CACHE: dict[str, str | None] = {}  # normalized query -> resolved URL, or None for a confirmed no-match
+_SONG_URL_CACHE_MAX = 1000  # same songs get picked repeatedly - cache hits don't cost a search unit; capped so this can't grow unbounded over a long-running process
+
+
+def _song_cache_key(query: str) -> str:
+    return re.sub(r"\s+", " ", query.strip().lower())
+
 
 async def _resolve_song_url(query: str) -> str | None:
     """Turns a plain-text song request into a real YouTube watch URL via
@@ -2582,8 +2589,19 @@ async def _resolve_song_url(query: str) -> str | None:
     there's no key configured or the API call itself failed. Returns None
     (no fallback - nothing to retry with, and ytsearch1 would just hit the
     same broken path for no gain) if the Data API explicitly found no
-    matching video for the query."""
-    if not _YOUTUBE_DATA_API_KEY or _YOUTUBE_URL_RE.match(query.strip()):
+    matching video for the query.
+
+    A successful match or a confirmed no-match is cached (by normalized
+    query text) so picking the same song again later - which happens a
+    lot, the same artists/tracks keep coming up - doesn't spend another
+    search unit against the API's daily quota. A quota/API error isn't
+    cached since it's transient and might succeed again shortly."""
+    if _YOUTUBE_URL_RE.match(query.strip()):
+        return query
+    cache_key = _song_cache_key(query)
+    if cache_key in _SONG_URL_CACHE:
+        return _SONG_URL_CACHE[cache_key]
+    if not _YOUTUBE_DATA_API_KEY:
         return query
     try:
         async with ClientSession() as session:
@@ -2598,10 +2616,13 @@ async def _resolve_song_url(query: str) -> str | None:
             return query
         items = data.get("items") or []
         video_id = items[0].get("id", {}).get("videoId") if items else None
-        if video_id:
-            return f"https://www.youtube.com/watch?v={video_id}"
-        print(f"[bot] radio: YouTube Data API found no results for {query!r}, skipping", flush=True)
-        return None
+        result = f"https://www.youtube.com/watch?v={video_id}" if video_id else None
+        if result is None:
+            print(f"[bot] radio: YouTube Data API found no results for {query!r}, skipping", flush=True)
+        if len(_SONG_URL_CACHE) >= _SONG_URL_CACHE_MAX:
+            _SONG_URL_CACHE.clear()
+        _SONG_URL_CACHE[cache_key] = result
+        return result
     except Exception as e:
         print(f"[bot] radio: YouTube Data API search failed for {query!r}: {e}", flush=True)
         return query
