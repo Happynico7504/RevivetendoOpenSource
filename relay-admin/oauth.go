@@ -283,7 +283,7 @@ func oauthRevokeToken(token string) {
 // oauthIssueFirstPartyToken is what myLoginHandler calls instead of the old
 // myNewSession: a single long-lived access token tagged to the reserved
 // "dashboard" client, no refresh token (nothing to rotate - this is exactly
-// today's 30-day "stay logged in" cookie, just stored under the mechanism
+// today's 7-day "stay logged in" cookie, just stored under the mechanism
 // third-party tokens also use).
 func oauthIssueFirstPartyToken(pid int64) string {
 	return oauthIssueAccessToken(pid, oauthDashboardClientID, oauthScopeIdentity, mySessionTTL)

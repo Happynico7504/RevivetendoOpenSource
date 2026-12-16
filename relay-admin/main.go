@@ -4784,14 +4784,16 @@ func apiV1Spotpass3DSNotes(w http.ResponseWriter, r *http.Request) {
 // mySessionTTL matches how sessions effectively behaved before this was
 // moved to runtimeCache (2026-09-17): the in-process sync.Map never expired
 // entries on its own, only losing them on a process restart - which in
-// practice logged every dashboard user out on every deploy. 30 days is a
-// generous "stay logged in" duration that now actually survives restarts.
+// practice logged every dashboard user out on every deploy.
 //
 // Login itself (2026-12-16) now goes through oauthIssueFirstPartyToken,
 // which uses this same TTL - the my_session cookie's value is an OAuth
 // access token tagged to the reserved "dashboard" client, not a bespoke
 // session format, so there is one token mechanism, not two. See oauth.go.
-const mySessionTTL = 30 * 24 * time.Hour
+//
+// 7 days (shortened 2026-12-16 from 30) bounds how long a stolen my_session
+// cookie or access token stays usable.
+const mySessionTTL = 7 * 24 * time.Hour
 
 func mySessionPID(r *http.Request) (int64, bool) {
 	// MCP tools call the /my/ handlers in-process as the API key's account (mcpDispatch).
