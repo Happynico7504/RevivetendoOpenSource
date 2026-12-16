@@ -1,76 +1,52 @@
 #!/bin/bash
-# Concatenates the authored src/js/gm/*.js files into the exact MargeFile*.js
-# bundle names index.html's (lost) release-mode loader expects - see
+# Copies the REAL recovered Wii Street U client into the exact paths
+# index.html's (previously thought lost) release-mode loader expects - see
 # index.html's loadScriptBeforeGoogleMapsAPI() (-> MargeFile10.js) and
-# loadScripts() (-> MargeFileOSS.js, MargeFile01-05.js). Re-run after editing
-# anything under src/.
+# loadScripts() (-> MargeFileOSS.js, MargeFile01-05.js). recovered/ holds the
+# genuine original bytes recovered 2026-12-15 from a real console's own
+# WebKit HTTP disk cache (content/.../common/shared/cache/{cache.fat,*.dcf}
+# in a save-data backup, parsed per the real on-disk format in the Wii Street
+# U OSS disclosure's HTTPCache.cpp) - NOT the from-scratch src/js/gm/*
+# reimplementation this project built earlier in its absence (kept on disk,
+# unused by this build, as a historical record of what was guessed before the
+# real files turned up; see git history for how it was wired in).
+# Re-run after replacing anything under recovered/.
 set -euo pipefail
 cd "$(dirname "$0")"
 
-SRC=src/js
 OUT="static/d-1_2_TRFkfLbPPkNnG7Q6vT/Yn5ccF5yhRpHvNDoYKrhYr3pqbVctI3NvWfwyULBxjURT1FOJOhGtP1xObeyFStQL7DjWu75V2iKDyReMf2w12C3HDbYBQrBwbHF/js"
-mkdir -p "$OUT"
+CSS_OUT="static/d-1_2_TRFkfLbPPkNnG7Q6vT/Yn5ccF5yhRpHvNDoYKrhYr3pqbVctI3NvWfwyULBxjURT1FOJOhGtP1xObeyFStQL7DjWu75V2iKDyReMf2w12C3HDbYBQrBwbHF/css"
+mkdir -p "$OUT/gm/resource" "$CSS_OUT"
 
-concat() {
-	local out="$1"; shift
-	{
-		echo "/* $(basename "$out") - built by wiistreetu-server/build.sh, do not edit directly - edit src/js/... and re-run. */"
-		for f in "$@"; do
-			echo
-			echo "/* --- $f --- */"
-			cat "$SRC/$f"
-		done
-	} > "$OUT/$out"
-}
+cp recovered/js/MargeFile01.js recovered/js/MargeFile02.js recovered/js/MargeFile03.js \
+	recovered/js/MargeFile04.js recovered/js/MargeFile05.js \
+	recovered/js/MargeFileOSS.js "$OUT/"
 
-# Loaded before the (stubbed) Google Maps API script - see
-# index.html's loadScriptBeforeGoogleMapsAPI().
-concat MargeFile10.js \
-	gm/util/ViewModelBase.js \
-	gm/util/Debug.js \
-	gm/util/Config.js \
-	gm/util/Localization.js \
-	gm/util/MapsConfig.js \
-	gm/views/CheckWbcViewModel.js \
-	gm/views/CalibrationDrcViewModel.js \
-	gm/views/CalibrationWbcViewModel.js \
-	gm/views/TitleViewModel.js \
-	gm/views/SvViewModel.js \
-	gm/views/play/PlayMenuViewModel.js \
-	gm/views/debug/DebugViewModel.js
+# TEMPORARY (see diag-shim.js's doc comment): prepended, not substituted, so
+# MargeFile10.js's own real bytes are untouched - remove this cat once the
+# post-MargeFile05.js stall being debugged (2026-12-15) is understood.
+cat diag-shim.js recovered/js/MargeFile10.js > "$OUT/MargeFile10.js"
 
-# Loaded after the Maps API script resolves - see index.html's loadScripts().
-concat MargeFile01.js \
-	gm/core/Bindings.js \
-	gm/core/Main.js \
-	gm/views/LoadingViewModel.js \
-	gm/views/EulaViewModel.js \
-	gm/views/CommonViewModelTV.js \
-	gm/views/RemainingStubs.js
+# The real release-mode localization/UI data table (gm.util.Config loads this
+# single file in release builds; debug builds load several smaller ones we
+# don't have - see MargeFile01.js's isRelease branch).
+cp recovered/js/gm/resource/data.json "$OUT/gm/resource/data.json"
 
-# Third-party OSS deps the original MargeFileOSS.js bundled (jQuery, Knockout
-# 2.3.0 - the exact version the lost debug-mode script list named, Underscore,
-# and CryptoJS's hmac-sha1/enc-base64 components) - period-correct public
-# libraries, not Nintendo's own code, vendored under vendor/ instead of
-# fetched at build time so this doesn't depend on the internet.
-{
-	echo "/* MargeFileOSS.js - vendored OSS deps (jQuery 1.10.2, CryptoJS 3.1.2 core/sha1/hmac/enc-base64, Knockout 2.3.0, Underscore 1.5.2). Built by build.sh - edit vendor/ and re-run. */"
-	for f in jquery.js core.js sha1.js hmac-sha1.js enc-base64-min.js knockout-2.3.0.js underscore.js; do
-		echo
-		cat "vendor/$f"
-		echo ";"
-	done
-} > "$OUT/MargeFileOSS.js"
+# Injected dynamically as a <link> into both tvDocument and gamePadDocument
+# (MargeFile10.js: `var url=baseUrl+"css/network.css"`), not referenced from
+# index.html's own static <link> tags (those load css/common.css and
+# css/style-tv.css, which - unlike the JS - the console already has locally on
+# the real game disc and needs nothing from this server).
+cp recovered/css/network.css "$CSS_OUT/network.css"
 
-# Reserved for future growth (real Map/Sv/Search/Miiverse/... implementations) -
-# index.html's releaseMode script list expects these filenames to exist even
-# though we have nothing to put in them yet.
-for n in 02 03 04 05; do
-	echo "/* MargeFile$n.js - reserved for future implementation, intentionally empty. */" > "$OUT/MargeFile$n.js"
-done
-
-# Served standalone (not part of any MargeFile bundle) - see MapsConfig.js.
-cp src/js/maps-api-stub.js "$OUT/maps-api-stub.js"
+# NOTE: the real recovered client (MargeFile10.js's gm.util.MapsConfig.getMapsAPIUrl)
+# requests the Google Maps JS API directly at https://maps.googleapis.com/maps/api/js,
+# not at any path under this server's own baseUrl - so unlike the old from-scratch
+# reimplementation, there's no "js/maps-api-stub.js" to copy here. That request is
+# instead redirected (DNS) and answered directly by account-proxy's own
+# handleMapsAPIStub (see account-proxy/wiistreetu.go) - src/js/maps-api-stub.js is
+# kept on disk as a historical record alongside the rest of src/js/gm/ but is no
+# longer built or served from here.
 
 # index.html/index-gp.html load these via plain <script src="js/tlb/nwf.js">/
 # <script src="js/ncl/nwf.js"> relative to themselves - real shipped disc

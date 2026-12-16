@@ -52,8 +52,15 @@ type samuraiApp struct {
 	OwnerPID    uint32 `json:"owner_pid"` // seller: paid purchases are credited to this wallet; 0 = Revivetendo
 	// Set on the titles relay-admin builds for downloadable videos
 	// (videos_titles.go): listed on the "Downloadable videos" channel instead
-	// of Apps.
+	// of the Apps-family channels below.
 	VideoID int64 `json:"video_id"`
+	// Which of the three Apps-family channels (samurai.go's directories list)
+	// this app shows on, when VideoID is 0: "official" (Revivetendo-built, see
+	// samuraiOfficialAppsDirID), "testing" (internal/proof-of-concept, see
+	// samuraiTestingDirID), or "community" (player submissions, not built yet
+	// - samuraiAppsDirID is reserved for it). Empty/unknown defaults to
+	// "testing" (appChannel()) so nothing already in the catalog goes unlisted.
+	Channel string `json:"channel,omitempty"`
 	// Earlier versions' CIAs (files in eshop-video/apps/), kept so the eShop
 	// can still fetch an installed older version's TMD after an update.
 	OldCIAs []string `json:"old_cias"`
@@ -284,8 +291,19 @@ func appTicketTIVs(accountID, deviceID string) string {
 	return sb.String()
 }
 
-// samuraiAppsDirID is the directory (channel) mint shows the apps in.
-const samuraiAppsDirID = 9000
+// samuraiAppsDirID, samuraiOfficialAppsDirID and samuraiTestingDirID are the
+// three channels (mint's "directories") an app (VideoID == 0) can be listed
+// on, split by appChannel() 2026-12-15 per Nico's request: Apps itself is
+// reserved for a future community-submission system (not built yet - stays
+// empty/unlisted until something actually ships there), Official Apps is
+// for Revivetendo-built apps (e.g. the planned 3DS Add Funds app), and every
+// app that was on the single old "Apps" channel before this split (the
+// eShop test/paid-test/moflex/Download Diagnostics titles) moved to Testing.
+const (
+	samuraiAppsDirID         = 9000
+	samuraiOfficialAppsDirID = 9002
+	samuraiTestingDirID      = 9003
+)
 
 func (c *samuraiCatalog) appByNSUID(id int64) *samuraiApp {
 	for i := range c.Apps {
@@ -296,23 +314,54 @@ func (c *samuraiCatalog) appByNSUID(id int64) *samuraiApp {
 	return nil
 }
 
-// samuraiAppsDirectory is the Apps channel. Its artwork is our own
-// (custom-tools/eshop-art/make_art.py, same style as Revivetendo TV in blue).
-func samuraiAppsDirectory(cat *samuraiCatalog) map[string]any {
+// appChannel is a.Channel, defaulting to "testing" for the apps already in
+// the catalog from before this field existed.
+func (a *samuraiApp) appChannel() string {
+	if a.Channel == "" {
+		return "testing"
+	}
+	return a.Channel
+}
+
+// samuraiAppChannelDirectory is one of the three Apps-family channels. All
+// three share the Apps artwork for now (custom-tools/eshop-art/make_art.py,
+// same style as Revivetendo TV in blue).
+func samuraiAppChannelDirectory(id int64, name, description string) map[string]any {
 	return map[string]any{
-		"id": samuraiAppsDirID, "type": "normal", "standard": false, "new": true,
-		"name": "Apps", "description": "Homebrew from the Revivetendo community",
+		"id": id, "type": "normal", "standard": false, "new": true,
+		"name": name, "description": description,
 		"icon_url": samuraiMediaURL("i/apps-channel-icon.jpg"), "icon_width": 102, "icon_height": 76,
 		"banner_url": samuraiMediaURL("i/apps-channel-banner.jpg"),
 	}
 }
 
-func samuraiAppsDirectoryContents(cat *samuraiCatalog) map[string]any {
-	return samuraiTitlesDirectory(samuraiAppsDirectory(cat), cat, false)
+func samuraiAppsDirectory(cat *samuraiCatalog) map[string]any {
+	return samuraiAppChannelDirectory(samuraiAppsDirID, "Apps", "Community app submissions (coming soon)")
 }
 
-// samuraiHasApps reports whether the catalog has apps (videos false) or video
-// titles (videos true).
+func samuraiOfficialAppsDirectory(cat *samuraiCatalog) map[string]any {
+	return samuraiAppChannelDirectory(samuraiOfficialAppsDirID, "Official Apps", "Apps built by the Revivetendo team")
+}
+
+func samuraiTestingDirectory(cat *samuraiCatalog) map[string]any {
+	return samuraiAppChannelDirectory(samuraiTestingDirID, "Testing", "Test and proof-of-concept apps")
+}
+
+func samuraiAppsDirectoryContents(cat *samuraiCatalog) map[string]any {
+	return samuraiTitlesDirectory(samuraiAppsDirectory(cat), cat, false, "community")
+}
+
+func samuraiOfficialAppsDirectoryContents(cat *samuraiCatalog) map[string]any {
+	return samuraiTitlesDirectory(samuraiOfficialAppsDirectory(cat), cat, false, "official")
+}
+
+func samuraiTestingDirectoryContents(cat *samuraiCatalog) map[string]any {
+	return samuraiTitlesDirectory(samuraiTestingDirectory(cat), cat, false, "testing")
+}
+
+// samuraiHasApps reports whether the catalog has video titles (videos true),
+// or any app (VideoID == 0) at all regardless of channel (videos false) -
+// still used for the Downloads-channel check and other videos==true callers.
 func samuraiHasApps(cat *samuraiCatalog, videos bool) bool {
 	for i := range cat.Apps {
 		if (cat.Apps[i].VideoID != 0) == videos {
@@ -322,9 +371,23 @@ func samuraiHasApps(cat *samuraiCatalog, videos bool) bool {
 	return false
 }
 
-// samuraiTitlesDirectory fills a channel with the apps, or with the
-// downloadable video titles.
-func samuraiTitlesDirectory(d map[string]any, cat *samuraiCatalog, videos bool) map[string]any {
+// samuraiHasAppsInChannel reports whether the catalog has an app (VideoID ==
+// 0) whose appChannel() matches channel - gates the three Apps-family
+// directories so an empty one (Apps/community and, until the Add Funds app
+// ships, Official Apps) doesn't show up at all.
+func samuraiHasAppsInChannel(cat *samuraiCatalog, channel string) bool {
+	for i := range cat.Apps {
+		if cat.Apps[i].VideoID == 0 && cat.Apps[i].appChannel() == channel {
+			return true
+		}
+	}
+	return false
+}
+
+// samuraiTitlesDirectory fills a channel with the apps on the given
+// appChannel() (ignored when videos is true), or with the downloadable
+// video titles.
+func samuraiTitlesDirectory(d map[string]any, cat *samuraiCatalog, videos bool, channel string) map[string]any {
 	contents := []any{}
 	// Updates are shop entries of their own, right after their app, like on
 	// Nintendo's eShop: that is where a player gets a newer update for an app
@@ -332,6 +395,9 @@ func samuraiTitlesDirectory(d map[string]any, cat *samuraiCatalog, videos bool) 
 	// itself after downloading an app without one).
 	for _, t := range cat.shopTitles() {
 		if (t.App.VideoID != 0) != videos {
+			continue
+		}
+		if !videos && t.App.appChannel() != channel {
 			continue
 		}
 		contents = append(contents, map[string]any{"index": len(contents) + 1, "title": samuraiShopTitleJSON(t, false)})
@@ -902,6 +968,29 @@ func serveNPNSNotifications(w http.ResponseWriter, r *http.Request) bool {
 	log.Printf("npns: %s %s from %s -> empty notification list", r.Method, r.URL.RequestURI(), realIP(r))
 	w.Header().Set("Content-Type", "application/json")
 	w.Write([]byte(`{"notifications":[]}`))
+	return true
+}
+
+// serveNPNSDeviceRegister answers nim's NPNS device-registration call
+// (POST https://<x>-npns.app.nintendo.net/api/v1/platforms/3ds/devices.json,
+// which the Nimbus patches turn into *.pretendo.cc). Like notifications.json,
+// Pretendo's real NPNS doesn't answer this at all - it previously fell through
+// to the generic pretendo.cc/own-domain proxy, which forwarded it to the dead
+// real host and returned a 502 after wiiUHTTPClient's 10s timeout
+// ("context deadline exceeded"). Found 2026-12-15 while tracing nim's generic
+// JSON-parse error 2001 (009-2001 on Add Funds) back through its own internal
+// HTTPS client/JSON-parser - this call is a plausible source of a malformed
+// response nim chokes on around the same time as other Add-Funds traffic.
+// Shape unconfirmed against a real capture; synthesizing a bare success object
+// is the same approach already proven for notifications.json.
+func serveNPNSDeviceRegister(w http.ResponseWriter, r *http.Request) bool {
+	h := strings.ToLower(r.Host)
+	if !strings.Contains(h, "-npns.app.") || !strings.HasSuffix(r.URL.Path, "/devices.json") {
+		return false
+	}
+	log.Printf("npns: %s %s from %s -> synthesized device-register success", r.Method, r.URL.RequestURI(), realIP(r))
+	w.Header().Set("Content-Type", "application/json")
+	w.Write([]byte(`{}`))
 	return true
 }
 

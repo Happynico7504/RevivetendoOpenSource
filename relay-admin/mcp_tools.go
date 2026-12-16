@@ -347,7 +347,7 @@ var mcpTools = []mcpTool{
 	{
 		Name: "tv_start_video_upload", Title: "Start a video upload",
 		Description: "Start uploading a video (max 300 MB, 10 minutes; converted for the 3DS and Wii U eShop, then reviewed by staff). Returns the upload id and chunk size. " +
-			"Then send the file in order, chunk by chunk, with tv_upload_video_chunk - or, if you can make HTTP requests, PUT each raw chunk to <endpoint base>/inkay/my/videos/api/chunk?id=<id>&offset=<bytes sent so far> " +
+			"Then send the file in order, chunk by chunk, with tv_upload_video_chunk - or, if you can make HTTP requests, PUT each raw chunk to <endpoint base>/rvt/my/videos/api/chunk?id=<id>&offset=<bytes sent so far> " +
 			"with the same Authorization: Bearer header (curl --data-binary). A 409 answer carries the offset to resume from. At most 3 videos waiting at once, 5 uploads per hour.",
 		InputSchema: mcpSchema([]string{"title", "size", "rights"}, map[string]any{
 			"title":       mcpProp("string", "1-60 characters"),
@@ -660,7 +660,7 @@ func mcpTVStart(c mcpCall) mcpToolResult {
 	}
 	res := mcpAPI(c, http.MethodPost, "/my/videos/api/start", a)
 	if !res.IsError {
-		res.StructuredContent["chunkPath"] = "/inkay/my/videos/api/chunk"
+		res.StructuredContent["chunkPath"] = "/rvt/my/videos/api/chunk"
 		text, _ := json.MarshalIndent(res.StructuredContent, "", "  ")
 		res.Content[0]["text"] = string(text)
 	}

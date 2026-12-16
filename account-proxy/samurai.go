@@ -33,6 +33,7 @@ package main
 import (
 	"encoding/json"
 	"html/template"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -180,6 +181,10 @@ func handleSamurai(w http.ResponseWriter, r *http.Request) {
 		serveSamuraiMedia(w, r)
 		return
 	}
+	if r.URL.Path == "/addfunds/redeem" {
+		handleAddFundsRedeem(w, r)
+		return
+	}
 	log.Printf("samurai: %s %s from %s", r.Method, r.URL.RequestURI(), ip)
 
 	// /samurai/ws/<country>/<endpoint...>
@@ -249,8 +254,20 @@ func handleSamurai(w http.ResponseWriter, r *http.Request) {
 			d["index"] = len(dirs) + 1
 			dirs = append(dirs, d)
 		}
-		if samuraiHasApps(cat, false) {
+		// Apps (community submissions) and Official Apps stay unlisted until
+		// something is actually live on them - see appChannel()'s doc comment.
+		if samuraiHasAppsInChannel(cat, "official") {
+			d := samuraiOfficialAppsDirectory(cat)
+			d["index"] = len(dirs) + 1
+			dirs = append(dirs, d)
+		}
+		if samuraiHasAppsInChannel(cat, "community") {
 			d := samuraiAppsDirectory(cat)
+			d["index"] = len(dirs) + 1
+			dirs = append(dirs, d)
+		}
+		if samuraiHasAppsInChannel(cat, "testing") {
+			d := samuraiTestingDirectory(cat)
 			d["index"] = len(dirs) + 1
 			dirs = append(dirs, d)
 		}
@@ -264,11 +281,19 @@ func handleSamurai(w http.ResponseWriter, r *http.Request) {
 		// Downloadable videos: their installable titles (relay-admin builds one
 		// per downloadable video, videos_titles.go), bought like apps.
 		if id == samuraiDownloadsDirID && samuraiHasApps(cat, true) {
-			out = samuraiTitlesDirectory(samuraiDownloadsDirectory(cat), cat, true)
+			out = samuraiTitlesDirectory(samuraiDownloadsDirectory(cat), cat, true, "")
 			break
 		}
-		if id == samuraiAppsDirID && samuraiHasApps(cat, false) {
+		if id == samuraiAppsDirID && samuraiHasAppsInChannel(cat, "community") {
 			out = samuraiAppsDirectoryContents(cat)
+			break
+		}
+		if id == samuraiOfficialAppsDirID && samuraiHasAppsInChannel(cat, "official") {
+			out = samuraiOfficialAppsDirectoryContents(cat)
+			break
+		}
+		if id == samuraiTestingDirID && samuraiHasAppsInChannel(cat, "testing") {
+			out = samuraiTestingDirectoryContents(cat)
 			break
 		}
 		for _, ch := range cat.Channels {
@@ -398,8 +423,270 @@ func handleSamurai(w http.ResponseWriter, r *http.Request) {
 	w.Write(body)
 }
 
-// wiiuShopPage is the Wii U eShop start page. The applet is an old WebKit
-// (Safari 6 era), so the script sticks to ES5.
+// wiiuIndexPage is the applet's real entry point (wood_index.html, also
+// served at "/"): a menu linking to the two sub-apps below. Startup/curtain
+// dismissal (see wiiuShopPage's comment) happens here since this is always
+// the first page the applet loads.
+var wiiuIndexPage = template.Must(template.New("index").Parse(`<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Revivetendo</title>
+<style>
+body{margin:0;background:#141414;color:#fff;font-family:sans-serif}
+#top{padding:16px 28px;background:#e2231a}
+#top h1{margin:0;font-size:32px}
+.menu{max-width:520px;margin:60px auto;padding:0 20px}
+.menu a{display:block;background:#222;color:#fff;text-decoration:none;font-size:26px;padding:26px 24px;border-radius:10px;margin-bottom:18px}
+.menu a:active{background:#333}
+#close{position:fixed;top:16px;right:28px;font-size:22px;padding:10px 22px;border:0;border-radius:8px;background:#fff;color:#e2231a}
+</style></head><body>
+<div id="top"><h1>Revivetendo</h1></div>
+<button id="close" onclick="closeApp()">Close</button>
+<div class="menu">
+<a href="/revivetendo-tv">Revivetendo TV</a>
+<a href="/add-funds">Add Funds</a>
+<a href="/balance">Balance</a>
+</div>
+<script>
+function wood(obj,fn,args){try{if(obj&&obj[fn])obj[fn].apply(obj,args)}catch(e){}}
+wood(window.wiiuBrowser,'endStartUp',[true]);
+wood(window.wiiuCurtain,'close',[]);
+wood(window.wiiuDialog,'hideLoading',[]);
+wood(window.wiiuBrowser,'showLoadingIcon',[false]);
+wiiuSound.playSoundByName('BGM_WAVE_BOOT_0', 3);
+function closeApp(){if(window.wiiuBrowser&&wiiuBrowser.closeApplication){wiiuBrowser.closeApplication()}else{history.back()}}
+</script></body></html>`))
+
+// wiiuAddFundsPage is the gift-code redeem page: no native Add Funds parsing
+// to match (that's the 3DS side, giftcodes.go's handleRedeemableCard) since
+// this whole page is ours. Same X-TV-PID account check as the TV social
+// features (samurai_social.go's tvViewer) backs the actual redeem.
+var wiiuAddFundsPage = template.Must(template.New("addfunds").Parse(`<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Add Funds</title>
+<style>
+body{margin:0;background:#141414;color:#fff;font-family:sans-serif}
+#top{display:-webkit-box;-webkit-box-align:center;padding:16px 28px;background:#e2231a}
+#top h1{-webkit-box-flex:1;margin:0;font-size:32px}
+#close{font-size:22px;padding:10px 22px;border:0;border-radius:8px;background:#fff;color:#e2231a}
+#home{font-size:22px;padding:10px 22px;border:0;border-radius:8px;background:#fff;color:#e2231a;margin-right:10px;text-decoration:none;display:inline-block}
+.box{max-width:520px;margin:60px auto;padding:0 28px}
+.box h2{margin:0 0 16px;font-size:26px}
+#rcode{width:100%;box-sizing:border-box;font-size:24px;padding:12px;border:0;border-radius:8px;text-transform:uppercase;letter-spacing:2px}
+#rmsg{min-height:24px;font-size:18px;margin:14px 0;color:#ff8a80}
+#rmsg.ok{color:#8aff9a}
+.box button{font-size:20px;padding:12px 24px;border:0;border-radius:8px;background:#e2231a;color:#fff}
+</style></head><body>
+<div id="top"><h1>Add Funds</h1><a id="home" href="/">Menu</a><button id="close" onclick="closeApp()">Close</button></div>
+<div class="box"><h2>Redeem a RevivetendoCoin Code</h2>
+<input id="rcode" type="text" maxlength="19" placeholder="Enter your code">
+<p id="rmsg"></p>
+<button onclick="submitRedeem()">Redeem</button>
+</div>
+<script>
+function wood(obj,fn,args){try{if(obj&&obj[fn])obj[fn].apply(obj,args)}catch(e){}}
+wood(window.wiiuBrowser,'endStartUp',[true]);
+wood(window.wiiuCurtain,'close',[]);
+wood(window.wiiuDialog,'hideLoading',[]);
+wood(window.wiiuBrowser,'showLoadingIcon',[false]);
+function closeApp(){if(window.wiiuBrowser&&wiiuBrowser.closeApplication){wiiuBrowser.closeApplication()}else{history.back()}}
+function $(i){return document.getElementById(i)}
+var PID='';
+try{if(window.wiiuNNA){var p=wiiuNNA.principalId;PID=String(typeof p==='function'?wiiuNNA.principalId():p)}}catch(e){}
+function submitRedeem(){var c=$('rcode').value.replace(/^\s+|\s+$/g,'');if(!c)return;var x=new XMLHttpRequest();
+x.open('POST','/ninja/redeem',true);x.setRequestHeader('X-TV-PID',PID);x.setRequestHeader('Content-Type','application/json');
+x.onreadystatechange=function(){if(x.readyState!==4)return;var d={};try{d=JSON.parse(x.responseText)}catch(e){}
+var m=$('rmsg');if(x.status===200){m.className='ok';m.textContent='Success! +'+d.coins+' coins (balance: '+d.balance+').';$('rcode').value=''}
+else{m.className='';m.textContent=d.error||'Something went wrong, please try again.'}};
+x.send(JSON.stringify({code:c}))}
+</script></body></html>`))
+
+// wiiuBalancePage shows the signed-in account's current RevivetendoCoin
+// balance. Same X-TV-PID/tvViewer account check as Add Funds; the amount
+// comes from /ninja/balance (handleWiiUShopBalance), which just calls the
+// same walletBalance used everywhere else (main.go).
+var wiiuBalancePage = template.Must(template.New("balance").Parse(`<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Balance</title>
+<style>
+body{margin:0;background:#141414;color:#fff;font-family:sans-serif}
+#top{display:-webkit-box;-webkit-box-align:center;padding:16px 28px;background:#e2231a}
+#top h1{-webkit-box-flex:1;margin:0;font-size:32px}
+#close{font-size:22px;padding:10px 22px;border:0;border-radius:8px;background:#fff;color:#e2231a}
+#home{font-size:22px;padding:10px 22px;border:0;border-radius:8px;background:#fff;color:#e2231a;margin-right:10px;text-decoration:none;display:inline-block}
+.box{max-width:520px;margin:60px auto;padding:0 28px}
+.box h2{margin:0 0 16px;font-size:26px}
+#bamt{font-size:48px;font-weight:bold}
+#bmsg{min-height:24px;font-size:18px;margin:14px 0;color:#ff8a80}
+#hist h3{margin:28px 0 10px;font-size:20px;color:#ccc}
+.h{border-top:1px solid #333;padding:10px 0;font-size:18px;display:-webkit-box;-webkit-box-align:center}
+.h .reason{-webkit-box-flex:1;color:#ddd}
+.h .date{color:#888;font-size:14px;margin-right:14px}
+.h .delta{font-weight:bold;min-width:70px;text-align:right}
+.h .delta.pos{color:#8aff9a}
+.h .delta.neg{color:#ff8a80}
+</style></head><body>
+<div id="top"><h1>Balance</h1><a id="home" href="/">Menu</a><button id="close" onclick="closeApp()">Close</button></div>
+<div class="box"><h2>Your RevivetendoCoin Balance</h2>
+<div id="bamt">...</div>
+<p id="bmsg"></p>
+<div id="hist"><h3>Recent Activity</h3><div id="hlist"></div></div>
+</div>
+<script>
+function wood(obj,fn,args){try{if(obj&&obj[fn])obj[fn].apply(obj,args)}catch(e){}}
+wood(window.wiiuBrowser,'endStartUp',[true]);
+wood(window.wiiuCurtain,'close',[]);
+wood(window.wiiuDialog,'hideLoading',[]);
+wood(window.wiiuBrowser,'showLoadingIcon',[false]);
+function closeApp(){if(window.wiiuBrowser&&wiiuBrowser.closeApplication){wiiuBrowser.closeApplication()}else{history.back()}}
+function $(i){return document.getElementById(i)}
+var PID='';
+try{if(window.wiiuNNA){var p=wiiuNNA.principalId;PID=String(typeof p==='function'?wiiuNNA.principalId():p)}}catch(e){}
+var x=new XMLHttpRequest();x.open('GET','/ninja/balance',true);x.setRequestHeader('X-TV-PID',PID);
+x.onreadystatechange=function(){if(x.readyState!==4)return;var d={};try{d=JSON.parse(x.responseText)}catch(e){}
+if(x.status===200){$('bamt').textContent=d.balance+' coins';renderHist(d.history||[])}else{$('bamt').textContent='--';$('bmsg').textContent=d.error||'Something went wrong, please try again.'}};
+x.send()
+function renderHist(h){var l=$('hlist');l.innerHTML='';for(var i=0;i<h.length;i++){var e=h[i],row=document.createElement('div'),d=document.createElement('span'),r=document.createElement('span'),delta=document.createElement('span');
+row.className='h';d.className='date';d.textContent=e.date;r.className='reason';r.textContent=e.reason;delta.className='delta '+(e.delta>=0?'pos':'neg');delta.textContent=(e.delta>=0?'+':'')+e.delta;
+row.appendChild(d);row.appendChild(r);row.appendChild(delta);l.appendChild(row)}
+if(!h.length){var n=document.createElement('div');n.className='h';n.textContent='No activity yet.';l.appendChild(n)}}
+</script></body></html>`))
+
+// wiiuWeightPage is EXPERIMENTAL (2026-12-15): a Balance Board diagnostic
+// page. The real Wii U eShop browser's "wood" WebKit port (WiiU_NWF_1.9.5
+// OSS, Source/WebKit/wiiu/WiiUExtensions/JSSystemEventDispatcher.cpp)
+// confirms Balance Board support is wired into the browser's DOM event
+// system: HasBalanceBoard()/BalanceBoardGetTGCWeight() etc. (LibPlatform's
+// PlatformInput.h) are dispatched as window-level custom events with these
+// exact literal type strings baked into the source - "BALANCE_BOARD_CONNECT",
+// "BALANCE_BOARD_DISCONNECT", "BALANCEBOARD_READ" (channel 3, corrected/TGC
+// weight as a single scalar), "BALANCEBOARD_READ0".."BALANCEBOARD_READ3"
+// (per-channel raw+avg weight), "BALANCE_BOARD_BATTERYCHANGED". Every such
+// event gets generic target/timestamp/type properties
+// (JSObjectAddGenericEventData in JSExtensionUtils.cpp), but the exact
+// property name the weight value itself is set under was NOT found in the
+// available source (no WiiUScalarData/WiiUVector2Data->JS conversion site
+// turned up outside JSSystemEventDispatcher.cpp itself) - so this page
+// dumps every own-enumerable property of each received event with a for-in
+// loop instead of assuming a field name, and logs the whole raw object to
+// wii_weight_log (main.go) so nothing is lost. Needs a Balance Board synced
+// and standing-ready BEFORE opening the eShop to mean anything.
+var wiiuWeightPage = template.Must(template.New("weight").Parse(`<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Weight</title>
+<style>
+body{margin:0;background:#141414;color:#fff;font-family:sans-serif}
+#top{display:-webkit-box;-webkit-box-align:center;padding:16px 28px;background:#e2231a}
+#top h1{-webkit-box-flex:1;margin:0;font-size:32px}
+#close{font-size:22px;padding:10px 22px;border:0;border-radius:8px;background:#fff;color:#e2231a}
+#home{font-size:22px;padding:10px 22px;border:0;border-radius:8px;background:#fff;color:#e2231a;margin-right:10px;text-decoration:none;display:inline-block}
+.box{max-width:700px;margin:40px auto;padding:0 28px}
+.box h2{margin:0 0 10px;font-size:26px}
+.box p.note{color:#aaa;font-size:15px}
+#status{font-size:20px;margin:16px 0;color:#ff8a80}
+#status.on{color:#8aff9a}
+#dump{background:#222;border-radius:8px;padding:14px;font-family:monospace;font-size:15px;white-space:pre-wrap;min-height:60px}
+#log{margin-top:20px}
+.l{border-top:1px solid #333;padding:8px 0;font-size:15px;font-family:monospace;color:#ccc;white-space:pre-wrap;word-break:break-all}
+</style></head><body>
+<div id="top"><h1>Weight (experimental)</h1><a id="home" href="/">Menu</a><button id="close" onclick="closeApp()">Close</button></div>
+<div class="box"><h2>Balance Board</h2>
+<p class="note">You can sync the Balance Board while this page is open. If nothing happens after connecting, try standing fully off it for a few seconds, then on - calibration may need that. This page just dumps whatever the console's browser sends us - the exact reading field isn't confirmed yet.</p>
+<div id="status">Waiting for a Balance Board event...</div>
+<div id="dump">(nothing received yet)</div>
+<div id="probe"></div>
+<div id="log"></div>
+</div>
+<script>
+function wood(obj,fn,args){try{if(obj&&obj[fn])obj[fn].apply(obj,args)}catch(e){}}
+wood(window.wiiuBrowser,'endStartUp',[true]);
+wood(window.wiiuCurtain,'close',[]);
+wood(window.wiiuDialog,'hideLoading',[]);
+wood(window.wiiuBrowser,'showLoadingIcon',[false]);
+function closeApp(){if(window.wiiuBrowser&&wiiuBrowser.closeApplication){wiiuBrowser.closeApplication()}else{history.back()}}
+function $(i){return document.getElementById(i)}
+var PID='';
+try{if(window.wiiuNNA){var p=wiiuNNA.principalId;PID=String(typeof p==='function'?wiiuNNA.principalId():p)}}catch(e){}
+function dumpObj(e){var o={};for(var k in e){try{var v=e[k];o[k]=(typeof v==='function')?'[function]':v}catch(ex){}}return o}
+function logLine(s){var l=$('log'),d=document.createElement('div');d.className='l';d.textContent=s;l.insertBefore(d,l.firstChild)}
+function onConnect(){$('status').className='on';$('status').textContent='Balance Board connected.';logLine('connected')}
+function onDisconnect(){$('status').className='';$('status').textContent='Balance Board disconnected.';logLine('disconnected')}
+function onBattery(e){logLine('battery changed: '+JSON.stringify(dumpObj(e)))}
+function onRead(e){var o=dumpObj(e);$('dump').textContent=JSON.stringify(o,null,2);logLine(JSON.stringify(o));
+var x=new XMLHttpRequest();x.open('POST','/ninja/weight',true);x.setRequestHeader('X-TV-PID',PID);x.setRequestHeader('Content-Type','application/json');x.send(JSON.stringify(o))}
+
+// Round 1 of this probe found: no global require(); window.wiiuDevice is
+// real but is a title/ticket/SKU management API (existsTitle, getSKU etc,
+// unrelated to input); window.wiiuBalanceBoard/wiiuBalanceboard don't
+// exist; window.wiiu DOES exist matching the documented gamepad/remote/
+// videoplayer/imageview shape (WiiUBrew wiki), but its dump ran off the
+// right edge of the screen before an undocumented extra key (like
+// "balanceboard") could be confirmed or ruled out - #log/#probe lines had
+// no CSS wrapping. Round 2: list Object.keys() explicitly instead of a
+// dump that can run off-screen, and also try wiiu.gamepad-style polling
+// (an update() method call, not an event) on any candidate sub-object,
+// since wiiu.gamepad itself is documented as poll-based (call update(),
+// read properties back), not event-based - a balance board sub-object
+// may well follow the same pattern instead of ever using the
+// BALANCEBOARD_READ* events this page also still listens for.
+function keysLine(label,obj){
+	if(obj===undefined||obj===null)return label+' -> '+obj;
+	var ks=[];for(var k in obj){ks.push(k)}
+	return label+' -> '+typeof obj+', keys: ['+ks.join(', ')+']';
+}
+var probeLines=[];
+probeLines.push(keysLine('window.wiiu',window.wiiu));
+if(window.wiiu){
+	// Round 1/2 only checked a handful of names and only window.wiiu's own
+	// for-in enumeration at the top level - a non-enumerable property (set
+	// via JSObjectSetProperty with kJSPropertyAttributeDontEnum) would be
+	// invisible to for-in but still reachable by direct bracket access, so
+	// check a much wider set of candidate names directly this round
+	// (same shared engine everywhere per Nico - if it's anywhere, it may
+	// just not be under a name/visibility this probe already tried).
+	var subs=['gamepad','remote','balanceboard','balanceBoard','BalanceBoard','balance','scale','board','wiiFit','wiifit','weightScale','wbc','controller','Controller','pro','procontroller','videoplayer','imageview'];
+	for(var s=0;s<subs.length;s++){
+		if(window.wiiu[subs[s]]!==undefined){
+			probeLines.push('  window.wiiu.'+subs[s]+keysLine('',window.wiiu[subs[s]]))
+		}
+	}
+	// Also check whether gamepad/remote themselves hide an addEventListener
+	// (possible non-enumerable method the earlier key dump wouldn't show).
+	probeLines.push('  window.wiiu.gamepad.addEventListener: '+(typeof (window.wiiu.gamepad&&window.wiiu.gamepad.addEventListener)));
+	probeLines.push('  window.wiiu.remote.addEventListener: '+(typeof (window.wiiu.remote&&window.wiiu.remote.addEventListener)));
+}
+probeLines.push(keysLine('window.wiiuDevice',window.wiiuDevice));
+probeLines.push('typeof require: '+(typeof require));
+probeLines.push('typeof window.addEventListener: '+(typeof window.addEventListener));
+var topCandidates=['wiiuBalance','wiiuScale','wiiuWBC','wiiuWeight','wiiuController','wiiuGamepad','wiiuRemote','wiiuInput'];
+for(var tc=0;tc<topCandidates.length;tc++){
+	var tv=window[topCandidates[tc]];
+	if(tv!==undefined)probeLines.push('  window.'+topCandidates[tc]+keysLine('',tv));
+}
+$('probe').innerHTML='<div style="margin-top:20px;font-size:15px;color:#aaa">Module probe (diagnostic):</div>';
+for(var k=0;k<probeLines.length;k++){var d=document.createElement('div');d.className='l';d.textContent=probeLines[k];$('probe').appendChild(d)}
+
+// Poll any wiiu.* sub-object that has an update() method (gamepad-style)
+// and dump its full state each tick, in case a balance-board-shaped
+// sub-object exists under a name this probe didn't guess.
+if(window.wiiu){
+	var pollNames=['gamepad','remote','balanceboard','balanceBoard','BalanceBoard','balance','scale','board','wiiFit','wiifit','weightScale','wbc'];
+	for(var p=0;p<pollNames.length;p++){(function(name){
+		var obj=window.wiiu[name];
+		if(obj&&typeof obj.update==='function'){
+			setInterval(function(){
+				try{obj.update();logLine('wiiu.'+name+'.update() -> '+JSON.stringify(dumpObj(obj)))}catch(e){}
+			},2000);
+		}
+	})(pollNames[p])}
+}
+
+// Also still listen for the native BALANCEBOARD_READ* DOM events in case
+// they do reach window directly after all.
+var evNames=['BALANCE_BOARD_CONNECT','BALANCE_BOARD_DISCONNECT','BALANCE_BOARD_BATTERYCHANGED','BALANCEBOARD_READ','BALANCEBOARD_READ0','BALANCEBOARD_READ1','BALANCEBOARD_READ2','BALANCEBOARD_READ3'];
+var handlers={BALANCE_BOARD_CONNECT:onConnect,BALANCE_BOARD_DISCONNECT:onDisconnect,BALANCE_BOARD_BATTERYCHANGED:onBattery};
+for(var n=0;n<evNames.length;n++){
+	try{window.addEventListener(evNames[n],handlers[evNames[n]]||onRead)}catch(e){}
+}
+</script></body></html>`))
+
+// wiiuShopPage is the Revivetendo TV video catalog, at /revivetendo-tv. The
+// applet is an old WebKit (Safari 6 era), so the script sticks to ES5.
 var wiiuShopPage = template.Must(template.New("wood").Parse(`<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>Revivetendo TV</title>
 <style>
@@ -407,6 +694,7 @@ body{margin:0;background:#141414;color:#fff;font-family:sans-serif}
 #top{display:-webkit-box;-webkit-box-align:center;padding:16px 28px;background:#e2231a}
 #top h1{-webkit-box-flex:1;margin:0;font-size:32px}
 #close{font-size:22px;padding:10px 22px;border:0;border-radius:8px;background:#fff;color:#e2231a}
+#home{font-size:22px;padding:10px 22px;border:0;border-radius:8px;background:#fff;color:#e2231a;margin-right:10px;text-decoration:none;display:inline-block}
 #telop{padding:10px 28px;background:#222;color:#ccc;font-size:18px}
 .ch h2{margin:24px 28px 12px;font-size:26px}
 .row{padding:0 28px}
@@ -430,7 +718,7 @@ body{margin:0;background:#141414;color:#fff;font-family:sans-serif}
 .c{border-top:1px solid #333;padding:10px 0;font-size:20px;word-wrap:break-word}
 .c b{color:#fff}.c span{color:#888;font-size:16px;margin-left:8px}.c div{color:#ddd;margin-top:4px;white-space:pre-wrap}
 </style></head><body>
-<div id="top"><h1>Revivetendo TV</h1><button id="close" onclick="closeApp()">Close</button></div>
+<div id="top"><h1>Revivetendo TV</h1><a id="home" href="/">Menu</a><button id="close" onclick="closeApp()">Close</button></div>
 {{range .Telops}}<div id="telop">{{.}}</div>{{end}}
 {{range .Channels}}<div class="ch"><h2>{{.Name}}</h2><div class="row">
 {{range .Videos}}<a class="v" href="#" onclick="play('{{.URL}}','{{.Name}}',{{.ID}},{{.Social}});return false"><img src="{{.Banner}}" alt=""><p>{{.Name}}</p>{{if .Social}}<p class="st">{{.Views}} views &middot; {{.Likes}} likes</p>{{end}}</a>{{end}}
@@ -474,6 +762,10 @@ function comment(){var t=$('ctext').value.replace(/^\s+|\s+$/g,'');if(!t)return;
 function stop(){var v=document.getElementById('vid');v.pause();v.removeAttribute('src');v.load();document.getElementById('player').style.display='none'}
 </script></body></html>`))
 
+// handleWiiUShop is the whole samurai.wup.shop.nicoch.net surface: an index
+// page at "/" (and the applet's real entry point, wood_index.html) linking to
+// the sub-apps, /revivetendo-tv (the video catalog), /add-funds (the
+// gift-code redeem page) and /balance, plus their shared API/media endpoints.
 func handleWiiUShop(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/media/") {
 		serveSamuraiMedia(w, r)
@@ -483,8 +775,48 @@ func handleWiiUShop(w http.ResponseWriter, r *http.Request) {
 		handleTVAPI(w, r)
 		return
 	}
+	if r.URL.Path == "/ninja/redeem" {
+		handleWiiUShopRedeem(w, r)
+		return
+	}
+	if r.URL.Path == "/ninja/balance" {
+		handleWiiUShopBalance(w, r)
+		return
+	}
+	if r.URL.Path == "/ninja/weight" {
+		handleWiiUShopWeightLog(w, r)
+		return
+	}
 	log.Printf("wiiu shop: %s %s from %s (UA %q)", r.Method, r.URL.RequestURI(), realIP(r), r.UserAgent())
-	if r.URL.Path != "/ninja/wood_index.html" && r.URL.Path != "/" {
+	if r.URL.Path == "/add-funds" {
+		handleWiiUAddFundsPage(w, r)
+		return
+	}
+	if r.URL.Path == "/balance" {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		if err := wiiuBalancePage.Execute(w, nil); err != nil {
+			log.Printf("wiiu shop: render balance: %v", err)
+		}
+		return
+	}
+	if r.URL.Path == "/weight" {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		if err := wiiuWeightPage.Execute(w, nil); err != nil {
+			log.Printf("wiiu shop: render weight: %v", err)
+		}
+		return
+	}
+	if r.URL.Path == "/ninja/wood_index.html" || r.URL.Path == "/" {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		if err := wiiuIndexPage.Execute(w, nil); err != nil {
+			log.Printf("wiiu shop: render index: %v", err)
+		}
+		return
+	}
+	if r.URL.Path != "/revivetendo-tv" {
 		http.NotFound(w, r)
 		return
 	}
@@ -538,6 +870,159 @@ func handleWiiUShop(w http.ResponseWriter, r *http.Request) {
 	if err := wiiuShopPage.Execute(w, data); err != nil {
 		log.Printf("wiiu shop: render: %v", err)
 	}
+}
+
+func handleWiiUAddFundsPage(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	if err := wiiuAddFundsPage.Execute(w, nil); err != nil {
+		log.Printf("wiiu shop: render add-funds: %v", err)
+	}
+}
+
+// handleWiiUShopRedeem backs the Add Funds page's redeem form. PID comes from
+// the same X-TV-PID header/tvViewer check as the TV social features
+// (samurai_social.go) - nothing Add-Funds-specific about that check, it just
+// already does what's needed here: confirm the header's PID really is this
+// console's signed-in account rather than trust it outright.
+func handleWiiUShopRedeem(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	pid := tvViewer(r)
+	if pid <= 0 {
+		tvJSON(w, http.StatusUnauthorized, map[string]string{"error": "Please sign in on this console first."})
+		return
+	}
+	var body struct {
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		tvJSON(w, http.StatusBadRequest, map[string]string{"error": "Bad request."})
+		return
+	}
+	res, err := giftCodeRedeem(uint32(pid), body.Code)
+	switch err {
+	case nil:
+		log.Printf("wiiu redeem: PID %d redeemed code, +%d coins, balance=%d", pid, res.Coins, res.Balance)
+		tvJSON(w, http.StatusOK, map[string]any{"coins": res.Coins, "balance": res.Balance})
+	case giftCodeErrUsed:
+		tvJSON(w, http.StatusBadRequest, map[string]string{"error": "This code has already been redeemed."})
+	case giftCodeErrNotFound:
+		tvJSON(w, http.StatusBadRequest, map[string]string{"error": "That code isn't recognized."})
+	default:
+		log.Printf("wiiu redeem: PID %d code %q: %v", pid, body.Code, err)
+		tvJSON(w, http.StatusInternalServerError, map[string]string{"error": "Something went wrong, please try again."})
+	}
+}
+
+// handleAddFundsRedeem backs the native "Revivetendo Add Funds" 3DS app
+// (custom-tools/addfunds-app), built 2026-12-15 to replace the real eShop's
+// Add Funds flow: coin crediting there always worked, but the console shows
+// a generic 009-2001 on the next screen (nim's own generic/malformed-JSON
+// code, unrelated to Add Funds specifically - see the eshop_apps.go/
+// giftcodes.go history). A plain native app has no equivalent native
+// result-code path to get wrong.
+//
+// Unlike the Wii U page, this app has no NNA-identity JS global to read a
+// PID from (no X-TV-PID), so it relies purely on fetchRealPID (main.go) -
+// the same IP-based account lookup every other NEX/eShop call on this
+// console already resolves against (ip_pid_cache / pidCache), since by the
+// time a player opens this app their console has already done other
+// authenticated Pretendo network activity this session.
+func handleAddFundsRedeem(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	pid := fetchRealPID(r)
+	if pid == 0 {
+		tvJSON(w, http.StatusUnauthorized, map[string]string{"error": "Could not identify your account. Please go online once (e.g. open the eShop) and try again."})
+		return
+	}
+	var body struct {
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		tvJSON(w, http.StatusBadRequest, map[string]string{"error": "Bad request."})
+		return
+	}
+	res, err := giftCodeRedeem(pid, body.Code)
+	switch err {
+	case nil:
+		log.Printf("addfunds app: PID %d redeemed code, +%d coins, balance=%d", pid, res.Coins, res.Balance)
+		tvJSON(w, http.StatusOK, map[string]any{"coins": res.Coins, "balance": res.Balance})
+	case giftCodeErrUsed:
+		tvJSON(w, http.StatusBadRequest, map[string]string{"error": "This code has already been redeemed."})
+	case giftCodeErrNotFound:
+		tvJSON(w, http.StatusBadRequest, map[string]string{"error": "That code isn't recognized."})
+	default:
+		log.Printf("addfunds app: PID %d code %q: %v", pid, body.Code, err)
+		tvJSON(w, http.StatusInternalServerError, map[string]string{"error": "Something went wrong, please try again."})
+	}
+}
+
+// handleWiiUShopBalance backs the Balance page. Same X-TV-PID/tvViewer
+// account check as redeem above; walletBalance is the same one used
+// everywhere else in account-proxy (main.go).
+func handleWiiUShopBalance(w http.ResponseWriter, r *http.Request) {
+	pid := tvViewer(r)
+	if pid <= 0 {
+		tvJSON(w, http.StatusUnauthorized, map[string]string{"error": "Please sign in on this console first."})
+		return
+	}
+	type histEntry struct {
+		Date   string `json:"date"`
+		Reason string `json:"reason"`
+		Delta  int    `json:"delta"`
+	}
+	var history []histEntry
+	// Same coin_ledger query/shape as the web dashboard's own spending history
+	// (relay-admin/patreon.go's myPatreonHandler), queried directly since
+	// account-proxy already owns this table.
+	rows, err := db.Query(`SELECT delta, reason, created_at FROM coin_ledger WHERE pid = $1 ORDER BY id DESC LIMIT 20`, pid)
+	if err != nil {
+		log.Printf("wiiu balance: history for %d: %v", pid, err)
+	} else {
+		defer rows.Close()
+		for rows.Next() {
+			var e histEntry
+			var createdAt time.Time
+			if rows.Scan(&e.Delta, &e.Reason, &createdAt) == nil {
+				e.Date = createdAt.Format("Jan 2 15:04")
+				history = append(history, e)
+			}
+		}
+	}
+	tvJSON(w, http.StatusOK, map[string]any{"balance": walletBalance(uint32(pid)), "history": history})
+}
+
+// handleWiiUShopWeightLog backs the experimental Weight page (see
+// wiiuWeightPage's doc comment): logs whatever raw object the page's
+// for-in dump of a BALANCEBOARD_READ* event captured, as-is, into
+// wii_weight_log for later inspection once the real field name is found.
+func handleWiiUShopWeightLog(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	pid := tvViewer(r)
+	if pid <= 0 {
+		tvJSON(w, http.StatusUnauthorized, map[string]string{"error": "Please sign in on this console first."})
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 16*1024))
+	if err != nil || !json.Valid(raw) {
+		tvJSON(w, http.StatusBadRequest, map[string]string{"error": "Bad request."})
+		return
+	}
+	if _, err := db.Exec(`INSERT INTO wii_weight_log(pid, raw) VALUES($1, $2)`, pid, raw); err != nil {
+		log.Printf("wiiu weight: log for %d: %v", pid, err)
+		tvJSON(w, http.StatusInternalServerError, map[string]string{"error": "Something went wrong, please try again."})
+		return
+	}
+	tvJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 // Uploaded videos (relay-admin/videos*.go) are listed in the catalog as

@@ -97,7 +97,7 @@ func adminSongEditor(w http.ResponseWriter, r *http.Request) {
 }
 
 func adminSongEditorReview(w http.ResponseWriter, r *http.Request) {
-	back := "/inkay/admin/songeditor/"
+	back := "/rvt/admin/songeditor/"
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, back, http.StatusSeeOther)
 		return
@@ -189,27 +189,27 @@ button{font:inherit;cursor:pointer;border:none;border-radius:4px;padding:.35rem 
 </style>
 </head>
 <body>
-<p><a href="/inkay/admin/">← Back to admin</a></p>
+<p><a href="/rvt/admin/">← Back to admin</a></p>
 <h1>Wii Karaoke U songs</h1>
-<p class="meta">Players make these in the <a href="/inkay/my/songeditor/" target="_blank">song editor</a>. There is no deployment pipeline yet — an approved song still needs to be wired into a private_songs slot by hand.</p>
+<p class="meta">Players make these in the <a href="/rvt/my/songeditor/" target="_blank">song editor</a>. There is no deployment pipeline yet — an approved song still needs to be wired into a private_songs slot by hand.</p>
 {{if .Msg}}<div class="msg">{{.Msg}}</div>{{end}}
 <div class="tabs">{{$st := .Status}}{{$c := .Counts}}{{range .Statuses}}<a href="?status={{.}}" class="{{if eq . $st}}on{{end}}">{{.}} ({{count $c .}})</a>{{end}}</div>
 {{range .Items}}
 <div class="item">
   <h2>#{{.ID}} {{.Title}}</h2>
   <div class="meta">by <strong>{{if .PNID}}{{.PNID}}{{else}}?{{end}}</strong> (PID {{.PID}}) · notes mode: {{if .NotesMode}}{{.NotesMode}}{{else}}?{{end}} ·
-    {{if .HasBuilt}}<a href="/inkay/admin/songeditor/download/{{.ID}}">download .ujk</a>{{else}}not built{{end}}<br>
+    {{if .HasBuilt}}<a href="/rvt/admin/songeditor/download/{{.ID}}">download .ujk</a>{{else}}not built{{end}}<br>
     {{if .SubmittedAt.Valid}}submitted {{.SubmittedAt.Time.Format "2006-01-02 15:04"}} · {{end}}{{if .ReviewedAt.Valid}}reviewed {{.ReviewedAt.Time.Format "2006-01-02 15:04"}} · {{end}}updated {{.UpdatedAt.Format "2006-01-02 15:04"}}</div>
   {{if .BuildError}}<div class="err">Build error: {{.BuildError}}</div>{{end}}
   {{if .ReviewNote}}<div class="note">Note: {{.ReviewNote}}</div>{{end}}
   {{if or (eq .Status "submitted") (eq .Status "rejected")}}
-  <form method="post" action="/inkay/admin/songeditor/review"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="from" value="{{.Status}}"><input type="hidden" name="action" value="approve"><button class="ok">Approve</button></form>
+  <form method="post" action="/rvt/admin/songeditor/review"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="from" value="{{.Status}}"><input type="hidden" name="action" value="approve"><button class="ok">Approve</button></form>
   {{end}}
   {{if or (eq .Status "submitted") (eq .Status "approved")}}
-  <form method="post" action="/inkay/admin/songeditor/review"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="from" value="{{.Status}}"><input type="hidden" name="action" value="reject"><textarea name="note" placeholder="Reason, shown to the creator" required></textarea><button class="no">Reject</button></form>
+  <form method="post" action="/rvt/admin/songeditor/review"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="from" value="{{.Status}}"><input type="hidden" name="action" value="reject"><textarea name="note" placeholder="Reason, shown to the creator" required></textarea><button class="no">Reject</button></form>
   {{end}}
   {{if or (eq .Status "approved") (eq .Status "rejected")}}
-  <form method="post" action="/inkay/admin/songeditor/review"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="from" value="{{.Status}}"><input type="hidden" name="action" value="reopen"><button class="re">Back to review</button></form>
+  <form method="post" action="/rvt/admin/songeditor/review"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="from" value="{{.Status}}"><input type="hidden" name="action" value="reopen"><button class="re">Back to review</button></form>
   {{end}}
 </div>
 {{else}}<p class="empty">Nothing here.</p>{{end}}

@@ -36,7 +36,7 @@ func mustContain(t *testing.T, out string, want ...string) {
 // A 3DS-only account: no Wii U content at all, wallet shown when present.
 func TestMyStatus3DSOnlyWithWallet(t *testing.T) {
 	out := renderStatus(t, myStatusData{PID: 1, PNID: "ds_only", MiiName: "Keaton", ShowWiiU: false, ShowWallet: true, WalletBalance: 42})
-	mustContain(t, out, "Keaton", "42 RevivetendoCoin", "Badge Arcade wallet", "/inkay/my/patreon")
+	mustContain(t, out, "Keaton", "42 RevivetendoCoin", "Badge Arcade wallet", "/rvt/my/patreon")
 	mustNotContain(t, out, "Friends", "No friends yet", "Offline", "Online", "refresh-label", "setInterval", "Status unavailable")
 }
 
@@ -66,7 +66,7 @@ func TestMyStatusBothConsoles(t *testing.T) {
 func TestMyStatusNavLinks(t *testing.T) {
 	for _, d := range []myStatusData{{PID: 1, PNID: "ds_only"}, {PID: 1, PNID: "wiiu", ShowWiiU: true}} {
 		out := renderStatus(t, d)
-		mustContain(t, out, `href="/inkay/my/account"`, `href="/inkay/my/patreon"`, `href="/inkay/my/discord"`)
+		mustContain(t, out, `href="/rvt/my/account"`, `href="/rvt/my/patreon"`, `href="/rvt/my/discord"`)
 		mustNotContain(t, out, "Discord ✓")
 	}
 	linked := renderStatus(t, myStatusData{PID: 1, PNID: "ds_only", DiscordLinked: true})
@@ -79,6 +79,6 @@ func TestLandingPageCards(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := buf.String()
-	mustContain(t, out, `href="/inkay/my/"`, `href="/inkay/stats/"`, `href="/inkay/admin/"`)
-	mustNotContain(t, out, `href="/inkay/my/discord"`, `href="/inkay/my/account"`, "Discord Link", "My Account")
+	mustContain(t, out, `href="/rvt/my/"`, `href="/rvt/stats/"`, `href="/rvt/admin/"`)
+	mustNotContain(t, out, `href="/rvt/my/discord"`, `href="/rvt/my/account"`, "Discord Link", "My Account")
 }

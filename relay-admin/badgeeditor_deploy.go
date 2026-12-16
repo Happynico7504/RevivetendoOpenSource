@@ -44,7 +44,7 @@ ALTER TABLE badge_arcade_deployments ADD COLUMN IF NOT EXISTS physics JSONB;
 ALTER TABLE badge_arcade_deployments ADD COLUMN IF NOT EXISTS layout_id BIGINT REFERENCES badge_arcade_creations (id) ON DELETE SET NULL;
 `
 
-const badgeArcadeDeployBase = "/inkay/admin/badge-arcade/deployments/"
+const badgeArcadeDeployBase = "/rvt/admin/badge-arcade/deployments/"
 
 func registerBadgeArcadeDeploy() {
 	if _, err := db.Exec(badgeArcadeDeploySchema); err != nil {
@@ -514,7 +514,7 @@ input[type=text],input[type=date],select{font:inherit;font-size:.9rem;border:1px
 </style>
 </head>
 <body>
-<p><a href="/inkay/admin/badge-arcade/">← Badge Arcade creations</a></p>
+<p><a href="/rvt/admin/badge-arcade/">← Badge Arcade creations</a></p>
 <h1>Badge Arcade deployments</h1>
 {{if .Msg}}<div class="msg">{{.Msg}}</div>{{end}}
 {{if .TemplateError}}<div class="err">Template machines unavailable: {{.TemplateError}}</div>{{end}}
@@ -526,7 +526,7 @@ Deployments appear in all three regions (EUR, USA, JPN): when a region's package
 The weekly lineup is the same in every region: <strong>Monday–Thursday</strong> show 30 random official machines a day (from all regions), <strong>Friday–Sunday</strong> only the deployments active that day, in random order (the hall can hold at most 30). A deployment's date range decides which weekends it appears on; training deployments also only run Friday–Sunday. Changes apply at the next daily build (00:02 UTC) or right away with <em>Publish now</em>.
 </div>
 
-<form method="post" action="/inkay/admin/badge-arcade/deployments/publish" style="margin-bottom:1rem"><button class="primary">Publish now</button> <span class="muted">rebuilds today's packages with the current deployments</span></form>
+<form method="post" action="/rvt/admin/badge-arcade/deployments/publish" style="margin-bottom:1rem"><button class="primary">Publish now</button> <span class="muted">rebuilds today's packages with the current deployments</span></form>
 
 <h2>Deployments</h2>
 <table>
@@ -535,19 +535,19 @@ The weekly lineup is the same in every region: <strong>Monday–Thursday</strong
 <tr>
 <td>{{.ID}}</td><td>{{.Name}}</td><td>{{.Slot}}</td><td>{{.Template}}{{if .LayoutID}}<br><span class="muted">custom layout #{{.LayoutID}}</span>{{end}}{{if .Physics}}<br><span class="muted">physics {{range $k, $v := .Physics}}{{$k}}={{$v}} {{end}}</span>{{end}}<br>{{if .StageID}}<span class="muted">on stage #{{.StageID}}</span>{{else}}<span style="color:#991b1b;font-size:.75rem;font-weight:600">no stage — not built, edit to pick one</span>{{end}}</td>
 <td>{{date .Start}} – {{date .End}}{{if .ActiveNow}}<br><span class="now">active today</span>{{end}}</td>
-<td class="thumbs">{{if .StageID}}<img class="stage" src="/inkay/admin/badge-arcade/img/{{.StageID}}/home.png" alt="" title="stage #{{.StageID}}">{{end}}{{range .BadgeIDs}}<img src="/inkay/admin/badge-arcade/img/{{.}}/home.png" alt="" title="#{{.}}">{{end}}</td>
+<td class="thumbs">{{if .StageID}}<img class="stage" src="/rvt/admin/badge-arcade/img/{{.StageID}}/home.png" alt="" title="stage #{{.StageID}}">{{end}}{{range .BadgeIDs}}<img src="/rvt/admin/badge-arcade/img/{{.}}/home.png" alt="" title="#{{.}}">{{end}}</td>
 <td><span class="pill {{.Status}}">{{.Status}}</span></td>
 <td>
   <a href="?edit={{.ID}}">edit</a>
-  {{$id := .ID}}{{$st := .Status}}{{range $s := statuses}}{{if ne $s $st}}<form class="inline" method="post" action="/inkay/admin/badge-arcade/deployments/status"><input type="hidden" name="id" value="{{$id}}"><input type="hidden" name="status" value="{{$s}}"><button>{{$s}}</button></form>{{end}}{{end}}
-  <form class="inline" method="post" action="/inkay/admin/badge-arcade/deployments/delete" onsubmit="return confirm('Delete deployment #{{.ID}}?')"><input type="hidden" name="id" value="{{.ID}}"><button class="del">delete</button></form>
+  {{$id := .ID}}{{$st := .Status}}{{range $s := statuses}}{{if ne $s $st}}<form class="inline" method="post" action="/rvt/admin/badge-arcade/deployments/status"><input type="hidden" name="id" value="{{$id}}"><input type="hidden" name="status" value="{{$s}}"><button>{{$s}}</button></form>{{end}}{{end}}
+  <form class="inline" method="post" action="/rvt/admin/badge-arcade/deployments/delete" onsubmit="return confirm('Delete deployment #{{.ID}}?')"><input type="hidden" name="id" value="{{.ID}}"><button class="del">delete</button></form>
 </td>
 </tr>
 {{else}}<tr><td colspan="8" class="muted">No deployments yet.</td></tr>{{end}}
 </table>
 
 <h2>{{if .Form.ID}}Edit deployment #{{.Form.ID}} <a href="./" class="muted">(new instead)</a>{{else}}New deployment{{end}}</h2>
-<form method="post" action="/inkay/admin/badge-arcade/deployments/save">
+<form method="post" action="/rvt/admin/badge-arcade/deployments/save">
 <fieldset>
 <input type="hidden" name="id" value="{{.Form.ID}}">
 <div class="row">
@@ -562,19 +562,19 @@ The weekly lineup is the same in every region: <strong>Monday–Thursday</strong
 </div>
 <div class="muted">Approved badges (they fill the template's prize spots in turn; one badge fills every spot):</div>
 <div class="badges">
-{{range .Badges}}<label><input type="checkbox" name="badge" value="{{.ID}}" {{if .Selected}}checked{{end}}><img src="/inkay/admin/badge-arcade/img/{{.ID}}/home.png" alt="">#{{.ID}} {{.Title}}<span class="muted">by {{if .PNID}}{{.PNID}}{{else}}?{{end}} · badge ID {{badgeid .ID}}</span></label>
-{{else}}<p class="muted">No approved badges yet — approve some in <a href="/inkay/admin/badge-arcade/">Badge Arcade creations</a>.</p>{{end}}
+{{range .Badges}}<label><input type="checkbox" name="badge" value="{{.ID}}" {{if .Selected}}checked{{end}}><img src="/rvt/admin/badge-arcade/img/{{.ID}}/home.png" alt="">#{{.ID}} {{.Title}}<span class="muted">by {{if .PNID}}{{.PNID}}{{else}}?{{end}} · badge ID {{badgeid .ID}}</span></label>
+{{else}}<p class="muted">No approved badges yet — approve some in <a href="/rvt/admin/badge-arcade/">Badge Arcade creations</a>.</p>{{end}}
 </div>
 <div class="muted">Layout — Nintendo's machine as it was (the template above), or an approved custom layout built on a template (its own template is used):</div>
 <div class="badges stages">
 <label><input type="radio" name="layout" value="0" {{if not .Form.LayoutID}}checked{{end}}><span style="width:150px;height:90px;display:flex;align-items:center;justify-content:center;background:#f3f4f6;border-radius:4px">template as is</span>Nintendo's layout</label>
-{{range .Layouts}}<label><input type="radio" name="layout" value="{{.ID}}" {{if .Selected}}checked{{end}}><img src="/inkay/admin/badge-arcade/img/{{.ID}}/home.png" alt="">#{{.ID}} {{.Title}}<span class="muted">by {{if .PNID}}{{.PNID}}{{else}}?{{end}}</span></label>
+{{range .Layouts}}<label><input type="radio" name="layout" value="{{.ID}}" {{if .Selected}}checked{{end}}><img src="/rvt/admin/badge-arcade/img/{{.ID}}/home.png" alt="">#{{.ID}} {{.Title}}<span class="muted">by {{if .PNID}}{{.PNID}}{{else}}?{{end}}</span></label>
 {{end}}
 </div>
 <div class="muted">Stage — the machine's background, required (custom badges never appear on Nintendo's stages; the template only provides the layout):</div>
 <div class="badges stages">
-{{range .Stages}}<label><input type="radio" name="stage" value="{{.ID}}" required {{if .Selected}}checked{{end}}><img src="/inkay/admin/badge-arcade/img/{{.ID}}/home.png" alt="">#{{.ID}} {{.Title}}<span class="muted">by {{if .PNID}}{{.PNID}}{{else}}?{{end}}</span></label>
-{{else}}<p class="muted">No approved stages yet — players make them in the <a href="/inkay/my/badge-arcade/stage.html" target="_blank">stage editor</a>; approve some in <a href="/inkay/admin/badge-arcade/">Badge Arcade creations</a>.</p>{{end}}
+{{range .Stages}}<label><input type="radio" name="stage" value="{{.ID}}" required {{if .Selected}}checked{{end}}><img src="/rvt/admin/badge-arcade/img/{{.ID}}/home.png" alt="">#{{.ID}} {{.Title}}<span class="muted">by {{if .PNID}}{{.PNID}}{{else}}?{{end}}</span></label>
+{{else}}<p class="muted">No approved stages yet — players make them in the <a href="/rvt/my/badge-arcade/stage.html" target="_blank">stage editor</a>; approve some in <a href="/rvt/admin/badge-arcade/">Badge Arcade creations</a>.</p>{{end}}
 </div>
 <details {{if .Form.Physics}}open{{end}}><summary class="muted">Badge physics overrides (empty = the template's values)</summary>
 <div class="row" style="margin-top:.5rem">{{$ph := .Form.Physics}}{{range .PhysicsFields}}

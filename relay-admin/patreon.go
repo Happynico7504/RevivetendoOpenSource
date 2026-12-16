@@ -39,10 +39,18 @@ func patreonLinkConfigured() bool {
 	return os.Getenv("PATREON_CLIENT_ID") != "" && os.Getenv("PATREON_CLIENT_SECRET") != "" && os.Getenv("PATREON_REDIRECT_URI") != ""
 }
 
-// patreonCoinsPerEuro is how many coins one euro of pledge earns (may be fractional,
-// e.g. 66.6667 makes a 3.00 pledge exactly 200 coins).
-func patreonCoinsPerEuro() float64 {
-	n, _ := strconv.ParseFloat(strings.TrimSpace(os.Getenv("PATREON_COINS_PER_EUR")), 64)
+// coinsPerEuro is how many coins one euro earns (may be fractional, e.g.
+// 66.6667 makes a 3.00 payment exactly 200 coins), shared by every payment
+// method - Patreon pledges and PayPal one-shot purchases (see paypal.go) - so
+// they always use the same exchange rate. COINS_PER_EUR is the current name;
+// PATREON_COINS_PER_EUR is kept as a fallback for existing deployments that
+// only set the old name.
+func coinsPerEuro() float64 {
+	v := strings.TrimSpace(os.Getenv("COINS_PER_EUR"))
+	if v == "" {
+		v = strings.TrimSpace(os.Getenv("PATREON_COINS_PER_EUR"))
+	}
+	n, _ := strconv.ParseFloat(v, 64)
 	return n
 }
 
@@ -104,7 +112,7 @@ func parsePatreonMember(body []byte) (patreonMember, bool) {
 // credit could not be applied so Patreon retries later.
 func patreonWebhook(w http.ResponseWriter, r *http.Request) {
 	secret := os.Getenv("PATREON_WEBHOOK_SECRET")
-	perEuro := patreonCoinsPerEuro()
+	perEuro := coinsPerEuro()
 	if secret == "" || perEuro <= 0 {
 		http.Error(w, "patreon crediting not configured", http.StatusServiceUnavailable)
 		return
@@ -198,13 +206,13 @@ type myPatreonData struct {
 func myPatreonHandler(w http.ResponseWriter, r *http.Request) {
 	pid, ok := mySessionPID(r)
 	if !ok {
-		http.Redirect(w, r, "/inkay/my/login", http.StatusFound)
+		http.Redirect(w, r, "/rvt/my/login", http.StatusFound)
 		return
 	}
 	data := myPatreonData{
 		Msg:        r.URL.Query().Get("msg"),
 		Configured: patreonLinkConfigured(),
-		Crediting:  os.Getenv("PATREON_WEBHOOK_SECRET") != "" && patreonCoinsPerEuro() > 0,
+		Crediting:  os.Getenv("PATREON_WEBHOOK_SECRET") != "" && coinsPerEuro() > 0,
 	}
 	data.PNID, _ = pnidForPID(pid)
 	if err := db.QueryRow(`SELECT full_name FROM patreon_links WHERE pid = $1`, pid).Scan(&data.PatreonName); err == nil {
@@ -229,11 +237,11 @@ func myPatreonHandler(w http.ResponseWriter, r *http.Request) {
 func myPatreonStart(w http.ResponseWriter, r *http.Request) {
 	pid, ok := mySessionPID(r)
 	if !ok {
-		http.Redirect(w, r, "/inkay/my/login", http.StatusFound)
+		http.Redirect(w, r, "/rvt/my/login", http.StatusFound)
 		return
 	}
 	if r.Method != http.MethodPost || !patreonLinkConfigured() {
-		http.Redirect(w, r, "/inkay/my/patreon", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/my/patreon", http.StatusSeeOther)
 		return
 	}
 	b := make([]byte, 16)
@@ -252,11 +260,11 @@ func myPatreonStart(w http.ResponseWriter, r *http.Request) {
 
 func myPatreonCallback(w http.ResponseWriter, r *http.Request) {
 	back := func(msg string) {
-		http.Redirect(w, r, "/inkay/my/patreon?msg="+url.QueryEscape(msg), http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/my/patreon?msg="+url.QueryEscape(msg), http.StatusSeeOther)
 	}
 	pid, ok := mySessionPID(r)
 	if !ok {
-		http.Redirect(w, r, "/inkay/my/login", http.StatusFound)
+		http.Redirect(w, r, "/rvt/my/login", http.StatusFound)
 		return
 	}
 	if e := r.URL.Query().Get("error"); e != "" {
@@ -336,13 +344,13 @@ func myPatreonCallback(w http.ResponseWriter, r *http.Request) {
 func myPatreonUnlink(w http.ResponseWriter, r *http.Request) {
 	pid, ok := mySessionPID(r)
 	if !ok {
-		http.Redirect(w, r, "/inkay/my/login", http.StatusFound)
+		http.Redirect(w, r, "/rvt/my/login", http.StatusFound)
 		return
 	}
 	if r.Method == http.MethodPost {
 		db.Exec(`DELETE FROM patreon_links WHERE pid = $1`, pid)
 	}
-	http.Redirect(w, r, "/inkay/my/patreon?msg="+url.QueryEscape("Patreon unlinked"), http.StatusSeeOther)
+	http.Redirect(w, r, "/rvt/my/patreon?msg="+url.QueryEscape("Patreon unlinked"), http.StatusSeeOther)
 }
 
 var myPatreonTmpl = template.Must(template.New("my-patreon").Funcs(tmplFuncs).Parse(`<!DOCTYPE html>
@@ -368,7 +376,7 @@ td{padding:.35rem .5rem;border-bottom:1px solid #f4f4f5}
 </style>
 </head>
 <body data-i18n-page-title="pt.title">
-<p><a href="/inkay/my/" data-i18n="common.back">← Back</a></p>
+<p><a href="/rvt/user" data-i18n="user.back_landing">← Back to the dashboard</a></p>
 <h1 data-i18n="pt.h1">Coins &amp; Patreon</h1>
 {{if .Msg}}<div class="msg"{{with msgKey .Msg}} data-i18n="{{.}}"{{end}}>{{.Msg}}</div>{{end}}
 <div class="box">
@@ -384,10 +392,10 @@ td{padding:.35rem .5rem;border-bottom:1px solid #f4f4f5}
 {{else if .Linked}}
   <p style="margin:0 0 .6rem"><span data-i18n="pt.linked">Linked to Patreon account</span> <strong>{{if .PatreonName}}{{.PatreonName}}{{else}}<span data-i18n="pt.name_hidden">(name hidden)</span>{{end}}</strong></p>
   <p class="muted" style="margin:0 0 .8rem">{{if .Crediting}}<span data-i18n="pt.crediting">Each successful monthly payment adds coins to your wallet automatically.</span>{{else}}<span data-i18n="pt.not_crediting">Automatic crediting isn't switched on yet.</span>{{end}}</p>
-  <form method="post" action="/inkay/my/patreon/unlink" onsubmit="return confirm(I18N.t('pt.confirm', 'Unlink this Patreon account?'))"><button class="ghost" type="submit" data-i18n="pt.unlink">Unlink</button></form>
+  <form method="post" action="/rvt/my/patreon/unlink" onsubmit="return confirm(I18N.t('pt.confirm', 'Unlink this Patreon account?'))"><button class="ghost" type="submit" data-i18n="pt.unlink">Unlink</button></form>
 {{else}}
   <p style="margin:0 0 .8rem" data-i18n="pt.intro">Link your Patreon account to receive coins automatically when you support us. Use the Patreon account you pay with.</p>
-  <form method="post" action="/inkay/my/patreon/start"><button type="submit" data-i18n="pt.link">Link Patreon</button></form>
+  <form method="post" action="/rvt/my/patreon/start"><button type="submit" data-i18n="pt.link">Link Patreon</button></form>
 {{end}}
 </div>
 

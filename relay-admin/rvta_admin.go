@@ -322,20 +322,20 @@ input[type=text],input[type=number],select{border:1px solid #d1d5db;border-radiu
 </style>
 </head>
 <body>
-<p><a href="/inkay/admin/">← Back to admin</a></p>
+<p><a href="/rvt/admin/">← Back to admin</a></p>
 <h1>RvtA diagnostics</h1>
 <div class="note">Battery, temperature, Wi-Fi, lid/sleep, running title and error codes from 3DS consoles with the Revivetendo
 patches, uploaded every 15 minutes, plus crash dumps and memory dumps (L + START + SELECT). <strong>{{.TotalConsoles}}</strong>
 consoles, <strong>{{.TotalSamples}}</strong> rows. "Console clock" is the console's own local time (the 3DS has no time zone);
 "Received" is the server's time.</div>
 
-<form method="get" action="/inkay/admin/rvta/" class="row">
+<form method="get" action="/rvt/admin/rvta/" class="row">
   <div class="field"><label>Friend code</label><input type="text" name="fc" value="{{.Q}}" placeholder="1234-5678-9012" size="16"></div>
   <div class="field"><label>Event</label><select name="event"><option value="">all</option>
     {{range .Events}}<option value="{{.}}"{{if eq . $.Event}} selected{{end}}>{{.}}</option>{{end}}</select></div>
   <div class="field"><label>Rows</label><input type="number" name="limit" value="{{.Limit}}" min="1" max="5000" style="width:6rem"></div>
   <button type="submit">Search</button>
-  {{if .Searched}}<a href="/inkay/admin/rvta/export.csv?fc={{.FC}}">⬇ All rows as CSV</a>{{end}}
+  {{if .Searched}}<a href="/rvt/admin/rvta/export.csv?fc={{.FC}}">⬇ All rows as CSV</a>{{end}}
 </form>
 {{if .Error}}<div class="err">{{.Error}}</div>{{end}}
 
@@ -347,7 +347,7 @@ consoles, <strong>{{.TotalSamples}}</strong> rows. "Console clock" is the consol
 <tr><th>Friend code</th><th>Consoles</th><th>Rows</th><th>Dumps</th><th>First upload</th><th>Last upload</th></tr>
 {{range .FriendCodes}}
 <tr>
-  <td class="mono"><a href="/inkay/admin/rvta/?fc={{.FriendCode}}">{{if .FriendCode}}{{fc .FriendCode}}{{else}}no friend account{{end}}</a></td>
+  <td class="mono"><a href="/rvt/admin/rvta/?fc={{.FriendCode}}">{{if .FriendCode}}{{fc .FriendCode}}{{else}}no friend account{{end}}</a></td>
   <td>{{.Consoles}}</td>
   <td>{{.Rows}}</td>
   <td>{{if .Dumps}}{{.Dumps}}{{else}}<span class="dim">0</span>{{end}}</td>
@@ -364,7 +364,7 @@ consoles, <strong>{{.TotalSamples}}</strong> rows. "Console clock" is the consol
 {{range .Consoles}}
 <tr>
   <td class="mono">{{short .ConsoleID}}</td>
-  <td class="mono"><a href="/inkay/admin/rvta/?fc={{.FriendCode}}">{{fc .FriendCode}}</a></td>
+  <td class="mono"><a href="/rvt/admin/rvta/?fc={{.FriendCode}}">{{fc .FriendCode}}</a></td>
   <td>{{.Version}}</td>
   <td>{{localTime .FirstSeen "datetime-sec"}}</td>
   <td>{{localTime .LastSeen "datetime-sec"}}</td>
@@ -387,7 +387,7 @@ consoles, <strong>{{.TotalSamples}}</strong> rows. "Console clock" is the consol
   <td>{{mib .Total}}</td>
   <td>{{if .Done}}complete{{else}}<span class="warn">{{pct .Received .Total}} %</span>{{end}}</td>
   <td>{{localTime .Started "datetime-sec"}}</td>
-  <td>{{if .Done}}<a href="/inkay/admin/rvta/dump?console={{.ConsoleID}}&name={{.Name}}">⬇ download</a>{{end}}</td>
+  <td>{{if .Done}}<a href="/rvt/admin/rvta/dump?console={{.ConsoleID}}&name={{.Name}}">⬇ download</a>{{end}}</td>
 </tr>
 {{else}}<tr><td colspan="7" class="dim">No dumps</td></tr>
 {{end}}

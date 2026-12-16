@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Revivetendo app metadata.
+
+  This file stays at the root of your source tree. The name/description/
+  price you set on your app's page on revivetendo.nicochristmann.net (relay-admin's
+  "My Apps") are what the eShop listing shows - this file only controls
+  build options and what the HOME Menu banner shows. Title id, product
+  code and the app's display name baked into the binary are filled in
+  automatically at build time from your app's configuration; you don't
+  set them here.
+-->
+<app>
+  <!-- HOME Menu banner: shown under the icon on the console, can differ
+       from your eShop listing name. -->
+  <bannerName>My Revivetendo App</bannerName>
+  <bannerDescription>A short tagline for the HOME Menu banner</bannerDescription>
+
+  <!-- Paths are relative to this file (meta/ is reserved for build output - put your own assets elsewhere, e.g. assets/). 48x48 PNG icon, 256x128 PNG banner,
+       16-bit PCM WAV chime (HOME Menu launch sound). Omit any of the three
+       to get a generic Revivetendo placeholder instead. -->
+  <icon>assets/icon.png</icon>
+  <banner>assets/banner.png</banner>
+  <audio>assets/audio.wav</audio>
+
+  <!-- KB, must be a multiple of 8; 0 if your app has no save data. -->
+  <saveDataSize>0</saveDataSize>
+
+  <!-- Extra services beyond the always-granted baseline (APT:U, gsp::Gpu,
+       gsp::Lcd, hid:USER, fs:USER). Add what your app calls into:
+       ac:u + soc:U + ssl:C + http:C for networking, cfg:u for region/
+       language, csnd:SND/ndsp:U for audio, cam:u for the camera, mic:u
+       for the microphone, news:u for Notifications, ptm:u for battery/
+       sleep info, y2r:u for camera YUV conversion. -->
+  <services>
+    <service>cfg:u</service>
+  </services>
+</app>

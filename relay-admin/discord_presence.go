@@ -70,11 +70,11 @@ func myLinkedDiscord(r *http.Request) (pid int64, discordID string, ok bool) {
 func myDiscordPresenceStart(w http.ResponseWriter, r *http.Request) {
 	pid, discordID, ok := myLinkedDiscord(r)
 	if !ok {
-		http.Redirect(w, r, "/inkay/my/login", http.StatusFound)
+		http.Redirect(w, r, "/rvt/my/login", http.StatusFound)
 		return
 	}
 	if r.Method != http.MethodPost || !discordPresenceConfigured() || discordID == "" {
-		http.Redirect(w, r, "/inkay/my/discord", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/my/discord", http.StatusSeeOther)
 		return
 	}
 	b := make([]byte, 16)
@@ -94,11 +94,11 @@ func myDiscordPresenceStart(w http.ResponseWriter, r *http.Request) {
 
 func myDiscordPresenceCallback(w http.ResponseWriter, r *http.Request) {
 	back := func(msg string) {
-		http.Redirect(w, r, "/inkay/my/discord?msg="+url.QueryEscape(msg), http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/my/discord?msg="+url.QueryEscape(msg), http.StatusSeeOther)
 	}
 	pid, discordID, ok := myLinkedDiscord(r)
 	if !ok {
-		http.Redirect(w, r, "/inkay/my/login", http.StatusFound)
+		http.Redirect(w, r, "/rvt/my/login", http.StatusFound)
 		return
 	}
 	if e := r.URL.Query().Get("error"); e != "" {
@@ -191,11 +191,11 @@ func myDiscordPresenceCallback(w http.ResponseWriter, r *http.Request) {
 func myDiscordPresenceUnlink(w http.ResponseWriter, r *http.Request) {
 	pid, ok := mySessionPID(r)
 	if !ok {
-		http.Redirect(w, r, "/inkay/my/login", http.StatusFound)
+		http.Redirect(w, r, "/rvt/my/login", http.StatusFound)
 		return
 	}
 	if r.Method != http.MethodPost {
-		http.Redirect(w, r, "/inkay/my/discord", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/my/discord", http.StatusSeeOther)
 		return
 	}
 	var access, headless string
@@ -211,5 +211,5 @@ func myDiscordPresenceUnlink(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	db.Exec(`DELETE FROM discord_presence_links WHERE pid = $1`, pid)
-	http.Redirect(w, r, "/inkay/my/discord?msg="+url.QueryEscape("Discord Rich Presence turned off"), http.StatusSeeOther)
+	http.Redirect(w, r, "/rvt/my/discord?msg="+url.QueryEscape("Discord Rich Presence turned off"), http.StatusSeeOther)
 }

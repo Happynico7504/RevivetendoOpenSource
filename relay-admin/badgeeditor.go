@@ -5,9 +5,9 @@ package main
 // creation under the player's PID. Admins review and deploy creations later
 // (account-proxy builds them into the daily SpotPass package).
 //
-// Routes live under /my/ so the existing my_session cookie (Path /inkay/my/
+// Routes live under /my/ so the existing my_session cookie (Path /rvt/my/
 // on the public site) reaches them; all URLs in the app are relative because
-// the public site sits behind the /inkay/ prefix:
+// the public site sits behind the /rvt/ prefix:
 //
 //	/my/badge-arcade/api/me            login state
 //	/my/badge-arcade/                  badge editor; stage.html is the stage editor
@@ -91,7 +91,7 @@ func registerBadgeEditor() {
 	http.Handle(badgeEditorBase, http.StripPrefix(badgeEditorBase, http.FileServer(http.FS(static))))
 	// Without this, ServeMux answers ".../badge-arcade" (no slash) with an
 	// absolute redirect to /my/badge-arcade/, which drops the public site's
-	// /inkay/ prefix. A relative Location keeps whatever prefix the browser used.
+	// /rvt/ prefix. A relative Location keeps whatever prefix the browser used.
 	http.HandleFunc(strings.TrimSuffix(badgeEditorBase, "/"), func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Location", "badge-arcade/")
 		w.WriteHeader(http.StatusMovedPermanently)

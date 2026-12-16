@@ -58,7 +58,7 @@ func renderAccount(t *testing.T, d myAccountData) string {
 
 func TestMyAccountAPIKeySection(t *testing.T) {
 	none := renderAccount(t, myAccountData{})
-	mustContain(t, none, "Change Password", "/inkay/my/mcp", "Generate API Key", "No API key yet")
+	mustContain(t, none, "Change Password", "/rvt/my/mcp", "Generate API Key", "No API key yet")
 	mustNotContain(t, none, "Reset API Key")
 
 	have := renderAccount(t, myAccountData{APIKeyPrefix: "rvt_0123abcd"})

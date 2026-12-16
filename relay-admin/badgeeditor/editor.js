@@ -5,7 +5,7 @@
 // login cookie reaches the API.
 (function () {
   "use strict";
-  var API = "api/"; // page is /inkay/my/badge-arcade/ on the public site
+  var API = "api/"; // page is /rvt/my/badge-arcade/ on the public site
   var SIZE = 128, ZOOM = 3; // stage = 384px
   var LANGS = [
     [0, "Japanese"], [2, "French"], [3, "German"], [4, "Italian"], [5, "Spanish"],
@@ -15,7 +15,7 @@
 
   var PAGES = { badge: "./", stage: "stage.html", crane: "layout.html" };
   var $ = function (id) { return document.getElementById(id); };
-  // T translates through the dashboard's i18n.js (keys in /inkay/i18n/lang/*.js),
+  // T translates through the dashboard's i18n.js (keys in /rvt/i18n/lang/*.js),
   // F fills its {placeholders}; both fall back to the English text.
   var T = function (key, en) { return window.I18N ? I18N.t(key, en) : en; };
   var F = function (key, en, args) { var s = T(key, en); return window.I18N ? I18N.fill(s, args) : s.replace(/\{(\w+)\}/g, function (m, k) { return k in args ? args[k] : m; }); };

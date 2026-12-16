@@ -131,7 +131,7 @@ func adminRelays(w http.ResponseWriter, r *http.Request) {
 
 func adminRelaysAdd(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Redirect(w, r, "/inkay/admin/relays/", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/relays/", http.StatusSeeOther)
 		return
 	}
 	id := strings.TrimSpace(r.FormValue("id"))
@@ -197,30 +197,30 @@ func adminRelaysAdd(w http.ResponseWriter, r *http.Request) {
 
 func adminRelaysToggle(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Redirect(w, r, "/inkay/admin/relays/", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/relays/", http.StatusSeeOther)
 		return
 	}
 	id := r.FormValue("id")
 	if !relayIDRe.MatchString(id) {
-		http.Redirect(w, r, "/inkay/admin/relays/?msg=Invalid+ID", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/relays/?msg=Invalid+ID", http.StatusSeeOther)
 		return
 	}
 	db.Exec(`UPDATE relays SET enabled = NOT enabled WHERE id = $1`, id)
-	http.Redirect(w, r, "/inkay/admin/relays/?msg=Updated+"+id+"+(takes+effect+within+about+10+seconds)", http.StatusSeeOther)
+	http.Redirect(w, r, "/rvt/admin/relays/?msg=Updated+"+id+"+(takes+effect+within+about+10+seconds)", http.StatusSeeOther)
 }
 
 func adminRelaysDelete(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Redirect(w, r, "/inkay/admin/relays/", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/relays/", http.StatusSeeOther)
 		return
 	}
 	id := r.FormValue("id")
 	if !relayIDRe.MatchString(id) {
-		http.Redirect(w, r, "/inkay/admin/relays/?msg=Invalid+ID", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/relays/?msg=Invalid+ID", http.StatusSeeOther)
 		return
 	}
 	db.Exec(`DELETE FROM relays WHERE id = $1`, id)
-	http.Redirect(w, r, "/inkay/admin/relays/?msg=Deleted+"+id, http.StatusSeeOther)
+	http.Redirect(w, r, "/rvt/admin/relays/?msg=Deleted+"+id, http.StatusSeeOther)
 }
 
 var relaysTmpl = template.Must(template.New("relays").Funcs(tmplFuncs).Parse(`<!DOCTYPE html>
@@ -259,7 +259,7 @@ code{background:#f4f4f5;padding:.1rem .3rem;border-radius:3px;font-size:.85em}
 </style>
 </head>
 <body>
-<p><a href="/inkay/admin/">← Back to admin</a></p>
+<p><a href="/rvt/admin/">← Back to admin</a></p>
 <h1>Relays</h1>
 {{if .Msg}}<div class="msg">{{.Msg}}</div>{{end}}
 {{if .Err}}<div class="err">{{.Err}}</div>{{end}}
@@ -290,11 +290,11 @@ code{background:#f4f4f5;padding:.1rem .3rem;border-radius:3px;font-size:.85em}
   <td style="font-size:.8rem;color:#666">{{if .LastSeen}}{{localTime .LastSeen "datetime"}}{{else}}<span style="color:#aaa">never</span>{{end}}</td>
   <td>{{if .Enabled}}enabled{{else}}<span style="color:#991b1b">disabled</span>{{end}}</td>
   <td style="white-space:nowrap">
-    <form method="post" action="/inkay/admin/relays/toggle" style="display:inline">
+    <form method="post" action="/rvt/admin/relays/toggle" style="display:inline">
       <input type="hidden" name="id" value="{{.ID}}">
       {{if .Enabled}}<button class="btn-off" type="submit">Disable</button>{{else}}<button class="btn-on" type="submit">Enable</button>{{end}}
     </form>
-    <form method="post" action="/inkay/admin/relays/delete" style="display:inline" onsubmit="return confirm('Delete relay {{.ID}}? Its bundle stops working immediately.')">
+    <form method="post" action="/rvt/admin/relays/delete" style="display:inline" onsubmit="return confirm('Delete relay {{.ID}}? Its bundle stops working immediately.')">
       <input type="hidden" name="id" value="{{.ID}}">
       <button class="btn-del" type="submit">Delete</button>
     </form>
@@ -306,7 +306,7 @@ code{background:#f4f4f5;padding:.1rem .3rem;border-radius:3px;font-size:.85em}
 
 <fieldset>
 <legend>Add relay</legend>
-<form method="post" action="/inkay/admin/relays/add">
+<form method="post" action="/rvt/admin/relays/add">
   <div class="row">
     <div class="field" style="max-width:130px"><label>ID</label><input type="text" name="id" placeholder="us-1" required pattern="[a-z0-9][a-z0-9-]{0,30}"></div>
     <div class="field"><label>Region</label>

@@ -113,15 +113,15 @@ func adminSwapdoodleLookup(w http.ResponseWriter, r *http.Request) {
 	noteID := strings.ToUpper(strings.Join(strings.Fields(r.URL.Query().Get("note_id")), ""))
 	noteID = strings.ReplaceAll(noteID, "-", "")
 	if noteID == "" {
-		http.Redirect(w, r, "/inkay/admin/spotpass-3ds/", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/spotpass-3ds/", http.StatusSeeOther)
 		return
 	}
 	dataID, _, err := swapdoodleLookupNoteID(noteID)
 	if err != nil {
-		http.Redirect(w, r, "/inkay/admin/spotpass-3ds/?err="+url.QueryEscape("Note ID "+noteID+": "+err.Error()), http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/spotpass-3ds/?err="+url.QueryEscape("Note ID "+noteID+": "+err.Error()), http.StatusSeeOther)
 		return
 	}
-	http.Redirect(w, r, fmt.Sprintf("/inkay/admin/spotpass-3ds/note/%d", dataID), http.StatusSeeOther)
+	http.Redirect(w, r, fmt.Sprintf("/rvt/admin/spotpass-3ds/note/%d", dataID), http.StatusSeeOther)
 }
 
 // adminSwapdoodleRaw redirects to a fresh presigned URL for the raw note

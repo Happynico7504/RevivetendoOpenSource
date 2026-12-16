@@ -1,0 +1,12 @@
+# Copy to app.mk (gitignored-friendly name the SDK Makefile -includes) to
+# customize your build without touching the canonical Makefile.
+
+# Extra include paths, e.g. for a vendored library.
+# INCLUDES := -Iexternal/somelib/include
+
+# Extra libraries to link, beyond -lctru -lm (already included by default).
+# For citro2d/citro3d UIs: LIBS := -lcitro2d -lcitro3d -lctru -lm
+
+# Override the default source/*.c + source/*.cpp discovery if you keep
+# sources elsewhere or need an explicit list/order.
+# SOURCES := source/main.c source/ui.c

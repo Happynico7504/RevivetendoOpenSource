@@ -410,7 +410,7 @@ func adminVideosChannels(w http.ResponseWriter, r *http.Request) {
 }
 
 func adminVideosReview(w http.ResponseWriter, r *http.Request) {
-	back := "/inkay/admin/videos/"
+	back := "/rvt/admin/videos/"
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, back, http.StatusSeeOther)
 		return
@@ -547,9 +547,9 @@ h2.sec{font-size:1.15rem;margin:2rem 0 .5rem}
 </style>
 </head>
 <body>
-<p><a href="/inkay/admin/">← Back to admin</a></p>
+<p><a href="/rvt/admin/">← Back to admin</a></p>
 <h1>Revivetendo TV videos</h1>
-<p class="meta">Players upload these on <a href="/inkay/my/videos" target="_blank">My Videos</a>. Approving puts a video live in the chosen channel right away, in the 3DS and Wii U eShops; rejecting a live video takes it down. The preview is the Wii U version; the 3DS gets the same picture at 400×240.</p>
+<p class="meta">Players upload these on <a href="/rvt/my/videos" target="_blank">My Videos</a>. Approving puts a video live in the chosen channel right away, in the 3DS and Wii U eShops; rejecting a live video takes it down. The preview is the Wii U version; the 3DS gets the same picture at 400×240.</p>
 {{if .Msg}}<div class="msg">{{.Msg}}</div>{{end}}
 <div class="tabs">{{$st := .Status}}{{$c := .Counts}}{{range .Statuses}}<a href="?status={{.}}" class="{{if eq . $st}}on{{end}}">{{.}} ({{count $c .}})</a>{{end}}<a href="?status=channels" class="{{if eq $st "channels"}}on{{end}}">channels ({{count $c "channels"}} to review)</a></div>
 {{$chans := .Channels}}
@@ -559,14 +559,14 @@ h2.sec{font-size:1.15rem;margin:2rem 0 .5rem}
 {{range .Submissions}}
 <div class="chan">
   <div class="imgs">
-    <figure><img src="/inkay/admin/videos/chsub/{{.ID}}/icon.jpg" width="102" height="76" alt=""><figcaption>icon</figcaption></figure>
-    <figure><img src="/inkay/admin/videos/chsub/{{.ID}}/banner.jpg" width="400" height="168" alt=""><figcaption>banner</figcaption></figure>
+    <figure><img src="/rvt/admin/videos/chsub/{{.ID}}/icon.jpg" width="102" height="76" alt=""><figcaption>icon</figcaption></figure>
+    <figure><img src="/rvt/admin/videos/chsub/{{.ID}}/banner.jpg" width="400" height="168" alt=""><figcaption>banner</figcaption></figure>
   </div>
   <h2>{{.Name}}</h2>
   <div class="meta">by <strong>{{if .PNID}}{{.PNID}}{{else}}?{{end}}</strong> (PID {{.PID}}) · submitted {{.CreatedAt.Format "2006-01-02 15:04"}}</div>
   {{if .Description}}<div class="desc">{{.Description}}</div>{{end}}
-  <form method="post" action="/inkay/admin/videos/channel-review"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="action" value="approve"><button class="ok">Approve &amp; publish</button></form>
-  <form method="post" action="/inkay/admin/videos/channel-review"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="action" value="reject"><textarea name="note" placeholder="Reason, shown to the player" required></textarea><button class="no">Reject</button></form>
+  <form method="post" action="/rvt/admin/videos/channel-review"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="action" value="approve"><button class="ok">Approve &amp; publish</button></form>
+  <form method="post" action="/rvt/admin/videos/channel-review"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="action" value="reject"><textarea name="note" placeholder="Reason, shown to the player" required></textarea><button class="no">Reject</button></form>
 </div>
 {{else}}<p class="empty">No channel submissions waiting.</p>{{end}}
 
@@ -574,11 +574,11 @@ h2.sec{font-size:1.15rem;margin:2rem 0 .5rem}
 <p class="meta">In the order the eShops list them. Uploaded images are scaled and cropped to 102×76 (icon) and 400×168 (banner); leave a file field empty to keep the current image.</p>
 {{$os := .OwnerSubs}}
 {{range .Channels}}
-<form class="chan" method="post" action="/inkay/admin/videos/channel" enctype="multipart/form-data">
+<form class="chan" method="post" action="/rvt/admin/videos/channel" enctype="multipart/form-data">
   <input type="hidden" name="id" value="{{.ID}}">
   <div class="imgs">
-    <figure>{{if .Icon}}<img src="/inkay/admin/videos/chimg/{{.Icon}}" width="102" height="76" alt="">{{end}}<figcaption>icon</figcaption></figure>
-    <figure>{{if .Banner}}<img src="/inkay/admin/videos/chimg/{{.Banner}}" width="400" height="168" alt="">{{end}}<figcaption>banner</figcaption></figure>
+    <figure>{{if .Icon}}<img src="/rvt/admin/videos/chimg/{{.Icon}}" width="102" height="76" alt="">{{end}}<figcaption>icon</figcaption></figure>
+    <figure>{{if .Banner}}<img src="/rvt/admin/videos/chimg/{{.Banner}}" width="400" height="168" alt="">{{end}}<figcaption>banner</figcaption></figure>
   </div>
   <div class="meta">Channel {{.ID}} · {{.Videos}} videos{{if .OwnerPID}} · player channel of <strong>{{if .Owner}}{{.Owner}}{{else}}?{{end}}</strong> (PID {{.OwnerPID}}){{end}}</div>
   <div class="fields">
@@ -590,11 +590,11 @@ h2.sec{font-size:1.15rem;margin:2rem 0 .5rem}
   </div>
   <button class="ok">Save</button>
 </form>
-{{with index $os .ID}}<form class="takedown" method="post" action="/inkay/admin/videos/channel-review"><input type="hidden" name="id" value="{{.}}"><input type="hidden" name="action" value="reject"><textarea name="note" placeholder="Reason, shown to the player" required></textarea><button class="no">Take down this player channel</button></form>{{end}}
+{{with index $os .ID}}<form class="takedown" method="post" action="/rvt/admin/videos/channel-review"><input type="hidden" name="id" value="{{.}}"><input type="hidden" name="action" value="reject"><textarea name="note" placeholder="Reason, shown to the player" required></textarea><button class="no">Take down this player channel</button></form>{{end}}
 {{end}}
 
 <h2 class="sec">Add a channel</h2>
-<form class="chan" method="post" action="/inkay/admin/videos/channel" enctype="multipart/form-data">
+<form class="chan" method="post" action="/rvt/admin/videos/channel" enctype="multipart/form-data">
   <div class="fields">
     <label>Name <input type="text" name="name" maxlength="60" required></label>
     <label>Description <textarea name="description" maxlength="500"></textarea></label>
@@ -609,10 +609,10 @@ h2.sec{font-size:1.15rem;margin:2rem 0 .5rem}
 <div class="item">
   <div>
     {{if or (eq .Status "submitted") (eq .Status "live") (eq .Status "rejected")}}
-    <video controls preload="none" poster="/inkay/admin/videos/media/{{.ID}}/banner.jpg" src="/inkay/admin/videos/media/{{.ID}}/video.mp4"></video>
+    <video controls preload="none" poster="/rvt/admin/videos/media/{{.ID}}/banner.jpg" src="/rvt/admin/videos/media/{{.ID}}/video.mp4"></video>
     <div class="imgs">
-      <figure><img src="/inkay/admin/videos/media/{{.ID}}/thumb.jpg" width="120" height="88" alt=""><figcaption>thumbnail</figcaption></figure>
-      <figure><img src="/inkay/admin/videos/media/{{.ID}}/banner.jpg" width="200" height="84" alt=""><figcaption>banner</figcaption></figure>
+      <figure><img src="/rvt/admin/videos/media/{{.ID}}/thumb.jpg" width="120" height="88" alt=""><figcaption>thumbnail</figcaption></figure>
+      <figure><img src="/rvt/admin/videos/media/{{.ID}}/banner.jpg" width="200" height="84" alt=""><figcaption>banner</figcaption></figure>
     </div>
     {{else}}<div class="meta">No preview yet ({{.Status}}).</div>{{end}}
   </div>
@@ -624,22 +624,22 @@ h2.sec{font-size:1.15rem;margin:2rem 0 .5rem}
     {{if .Error}}<div class="note">Conversion: {{.Error}}</div>{{end}}
     {{if .ReviewNote}}<div class="note">Note: {{.ReviewNote}}</div>{{end}}
     {{if or (eq .Status "submitted") (eq .Status "rejected")}}
-    <form method="post" action="/inkay/admin/videos/review"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="from" value="{{.Status}}"><input type="hidden" name="action" value="approve">
+    <form method="post" action="/rvt/admin/videos/review"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="from" value="{{.Status}}"><input type="hidden" name="action" value="approve">
       {{$want := .Channel}}<select name="channel">{{range $chans}}<option value="{{.ID}}"{{if eq .ID $want}} selected{{end}}>{{.Name}}{{if .Owner}} (by {{.Owner}}){{end}}</option>{{end}}</select>
       <button class="ok">Approve &amp; publish</button></form>
     {{end}}
     {{if or (eq .Status "submitted") (eq .Status "live")}}
-    <form method="post" action="/inkay/admin/videos/review"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="from" value="{{.Status}}"><input type="hidden" name="action" value="reject"><textarea name="note" placeholder="Reason, shown to the uploader" required></textarea><button class="no">{{if eq .Status "live"}}Take down{{else}}Reject{{end}}</button></form>
+    <form method="post" action="/rvt/admin/videos/review"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="from" value="{{.Status}}"><input type="hidden" name="action" value="reject"><textarea name="note" placeholder="Reason, shown to the uploader" required></textarea><button class="no">{{if eq .Status "live"}}Take down{{else}}Reject{{end}}</button></form>
     {{end}}
     {{if eq .Status "rejected"}}
-    <form method="post" action="/inkay/admin/videos/review"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="from" value="{{.Status}}"><input type="hidden" name="action" value="reopen"><button class="re">Back to review</button></form>
+    <form method="post" action="/rvt/admin/videos/review"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="from" value="{{.Status}}"><input type="hidden" name="action" value="reopen"><button class="re">Back to review</button></form>
     {{end}}
     {{if .Comments}}<details class="comments"><summary>Comments ({{len .Comments}})</summary>
     {{$vid := .ID}}{{$st2 := .Status}}{{range .Comments}}<div class="cmt"><span class="who">{{if .PNID}}{{.PNID}}{{else}}PID {{.PID}}{{end}} · {{.CreatedAt.Format "2006-01-02 15:04"}}</span><div>{{.Body}}</div>
-    <form method="post" action="/inkay/admin/videos/review"><input type="hidden" name="id" value="{{$vid}}"><input type="hidden" name="from" value="{{$st2}}"><input type="hidden" name="action" value="delcomment"><input type="hidden" name="comment" value="{{.ID}}"><button class="del">Delete comment</button></form></div>{{end}}
+    <form method="post" action="/rvt/admin/videos/review"><input type="hidden" name="id" value="{{$vid}}"><input type="hidden" name="from" value="{{$st2}}"><input type="hidden" name="action" value="delcomment"><input type="hidden" name="comment" value="{{.ID}}"><button class="del">Delete comment</button></form></div>{{end}}
     </details>{{end}}
     {{if ne .Status "processing"}}
-    <form method="post" action="/inkay/admin/videos/review" onsubmit="return confirm('Delete video #{{.ID}} and its files for good?')"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="from" value="{{.Status}}"><input type="hidden" name="action" value="delete"><button class="del">Delete</button></form>
+    <form method="post" action="/rvt/admin/videos/review" onsubmit="return confirm('Delete video #{{.ID}} and its files for good?')"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="from" value="{{.Status}}"><input type="hidden" name="action" value="delete"><button class="del">Delete</button></form>
     {{end}}
   </div>
 </div>

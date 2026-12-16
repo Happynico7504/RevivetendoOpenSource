@@ -3,7 +3,7 @@
 // reaches the API (see songeditor.go).
 (function () {
   "use strict";
-  var API = "api/"; // page is /inkay/my/songeditor/ on the public site
+  var API = "api/"; // page is /rvt/my/songeditor/ on the public site
 
   var $ = function (id) { return document.getElementById(id); };
   var esc = function (s) { return String(s).replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); };

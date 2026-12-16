@@ -1,7 +1,7 @@
 package main
 
 // MCP (Model Context Protocol) endpoint for players' own AI tools, at
-// /inkay/my/mcp. Streamable HTTP transport, stateless: every JSON-RPC request
+// /rvt/my/mcp. Streamable HTTP transport, stateless: every JSON-RPC request
 // is a POST answered with a single application/json response (no SSE stream,
 // no Mcp-Session-Id). Auth is the per-account API key from My Account, sent as
 // "Authorization: Bearer <key>"; the tools (mcp_tools.go) act only as that

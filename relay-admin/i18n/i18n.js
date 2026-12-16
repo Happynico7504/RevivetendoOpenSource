@@ -20,7 +20,7 @@
   };
   var RTL = { ar: true, fa: true };
   var STORAGE_KEY = 'revivetendo-lang';
-  var BASE = '/inkay/i18n/';
+  var BASE = '/rvt/i18n/';
   // Filled in by relay-admin with a hash of the language files, so a changed
   // translation is fetched right away instead of after the hour-long cache.
   var VERSION = '__I18N_VERSION__';

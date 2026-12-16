@@ -12,7 +12,7 @@ func myVideosPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, ok := mySessionPID(r); !ok {
-		http.Redirect(w, r, "/inkay/my/login", http.StatusFound)
+		http.Redirect(w, r, "/rvt/my/login", http.StatusFound)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html")
@@ -77,9 +77,9 @@ button.submit:disabled{opacity:.6;cursor:default}
 </head>
 <body data-i18n-page-title="vid.title">
 <div class="nav" data-lang-slot>
-  <a href="/inkay/my/" data-i18n="nav.back_my">← Back to My Status</a>
+  <a href="/rvt/user" data-i18n="user.back_landing">← Back to the dashboard</a>
   <span style="color:#d1d5db">|</span>
-  <form class="logout-form" method="post" action="/inkay/my/logout">
+  <form class="logout-form" method="post" action="/rvt/my/logout">
     <button class="logout-btn" type="submit" data-i18n="nav.signout">Sign out</button>
   </form>
 </div>
@@ -162,7 +162,7 @@ button.submit:disabled{opacity:.6;cursor:default}
   function fmt(s, a) { return s.replace(/\{(\w+)\}/g, function (m, k) { return k in a ? String(a[k]) : m; }); }
   function $(id) { return document.getElementById(id); }
   function api(method, url, body) {
-    return fetch('/inkay/my/videos/api/' + url, {
+    return fetch('/rvt/my/videos/api/' + url, {
       method: method, credentials: 'same-origin',
       headers: { 'X-Requested-With': 'revivetendo', 'Content-Type': body instanceof Blob ? 'application/octet-stream' : 'application/json' },
       body: body === undefined ? undefined : (body instanceof Blob ? body : JSON.stringify(body))
@@ -213,7 +213,7 @@ button.submit:disabled{opacity:.6;cursor:default}
       vids.forEach(function (v) {
         busy = busy || v.status === 'processing';
         var box = el('div', 'vid');
-        if (v.hasPreview) { var img = el('img'); img.src = '/inkay/my/videos/media/' + v.id + '/thumb.jpg'; img.alt = ''; box.appendChild(img); }
+        if (v.hasPreview) { var img = el('img'); img.src = '/rvt/my/videos/media/' + v.id + '/thumb.jpg'; img.alt = ''; box.appendChild(img); }
         else box.appendChild(el('div', 'ph'));
         var info = el('div');
         info.appendChild(el('h3', '', v.title));
@@ -230,7 +230,7 @@ button.submit:disabled{opacity:.6;cursor:default}
         if (v.status === 'submitted' || v.status === 'live' || v.status === 'rejected') info.appendChild(downloadRow(v));
         if (v.status === 'failed') info.appendChild(el('div', 'note', t(v.errorKey || 'vid.failed_help', v.error || 'This video could not be converted. Try another file (MP4 works best).')));
         var acts = el('div', 'acts');
-        if (v.hasPreview) { var a = el('a', '', t('vid.watch', 'Watch preview')); a.href = '/inkay/my/videos/media/' + v.id + '/video.mp4'; a.target = '_blank'; acts.appendChild(a); }
+        if (v.hasPreview) { var a = el('a', '', t('vid.watch', 'Watch preview')); a.href = '/rvt/my/videos/media/' + v.id + '/video.mp4'; a.target = '_blank'; acts.appendChild(a); }
         if (v.status !== 'processing') {
           var del = el('button', 'del', t(v.status === 'live' ? 'vid.remove_live' : 'vid.delete', v.status === 'live' ? 'Remove from Revivetendo TV' : 'Delete'));
           del.onclick = function () {
@@ -257,7 +257,7 @@ button.submit:disabled{opacity:.6;cursor:default}
       if (c.status === 'live') { var o = el('option', '', c.name); o.value = c.catalogId; pick.appendChild(o); }
       var box = el('div', 'chan'), pics = el('div', 'pics');
       ['icon', 'banner'].forEach(function (k) {
-        var img = el('img'); img.src = '/inkay/my/videos/channel-media/' + c.id + '/' + k + '.jpg'; img.alt = '';
+        var img = el('img'); img.src = '/rvt/my/videos/channel-media/' + c.id + '/' + k + '.jpg'; img.alt = '';
         img.width = k === 'icon' ? 102 : 400; img.height = k === 'icon' ? 76 : 168; pics.appendChild(img);
       });
       box.appendChild(pics);
@@ -292,7 +292,7 @@ button.submit:disabled{opacity:.6;cursor:default}
     if ($('chrights').checked) fd.append('rights', '1');
     $('chgo').disabled = true;
     m.className = 'msg'; m.textContent = t('vid.ch_sending', 'Sending…');
-    fetch('/inkay/my/videos/api/channel', { method: 'POST', credentials: 'same-origin', headers: { 'X-Requested-With': 'revivetendo' }, body: fd })
+    fetch('/rvt/my/videos/api/channel', { method: 'POST', credentials: 'same-origin', headers: { 'X-Requested-With': 'revivetendo' }, body: fd })
       .then(function (r) { return r.json().catch(function () { return { error: r.status === 413 ? t('vid.ch_err_image_size', 'Images can be at most 4 MB each.') : '' }; }); })
       .then(function (j) {
         if (!j.id) throw j;

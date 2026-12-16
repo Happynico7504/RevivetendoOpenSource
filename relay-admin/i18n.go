@@ -18,7 +18,7 @@ import (
 var i18nFiles embed.FS
 
 // i18nScript is the tag every translated page puts in <head>.
-const i18nScript = `<script src="/inkay/i18n/i18n.js"></script>`
+const i18nScript = `<script src="/rvt/i18n/i18n.js"></script>`
 
 func init() {
 	sub, err := fs.Sub(i18nFiles, "i18n")
@@ -82,4 +82,14 @@ var msgKeys = map[string]string{
 	"That Patreon account is already linked to another PNID":                          "msg.pt_taken",
 	"Patreon linked":   "msg.pt_linked",
 	"Patreon unlinked": "msg.pt_unlinked",
+
+	"Enter a valid amount of coins":                                             "msg.buycoins_bad_amount",
+	"Could not reach PayPal":                                                    "msg.buycoins_unreachable",
+	"Could not start the payment":                                               "msg.buycoins_start_failed",
+	"That payment link is missing its order":                                    "msg.buycoins_missing_order",
+	"That order was not found":                                                  "msg.buycoins_order_not_found",
+	"PayPal could not confirm that payment":                                     "msg.buycoins_not_confirmed",
+	"That payment was not completed":                                            "msg.buycoins_not_completed",
+	"Payment went through, but the code could not be created - contact support": "msg.buycoins_code_failed",
+	"Payment was cancelled":                                                     "msg.buycoins_cancelled",
 }

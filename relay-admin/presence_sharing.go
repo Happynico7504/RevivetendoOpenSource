@@ -27,11 +27,11 @@ func setPresenceSharing(pid int64, overlayOnline, publicList bool) error {
 func myPresenceSharingHandler(w http.ResponseWriter, r *http.Request) {
 	pid, ok := mySessionPID(r)
 	if !ok {
-		http.Redirect(w, r, "/inkay/my/login", http.StatusFound)
+		http.Redirect(w, r, "/rvt/my/login", http.StatusFound)
 		return
 	}
 	if r.Method != http.MethodPost {
-		http.Redirect(w, r, "/inkay/my/account#sharing", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/my/account#sharing", http.StatusSeeOther)
 		return
 	}
 	if err := setPresenceSharing(pid, r.FormValue("overlay_online") == "1", r.FormValue("public_list") == "1"); err != nil {
@@ -195,11 +195,12 @@ a{color:#2563eb}
 </head>
 <body data-i18n-page-title="online.title">
 <div data-lang-slot></div>
+<p><a href="/" data-i18n="common.back">← Back</a></p>
 <h1 data-i18n="online.h1">Who's Online</h1>
 <div class="bar">
   <span data-i18n="online.count" data-i18n-args='{"n":{{.Online}},"total":{{len .Users}}}'>{{.Online}} of {{len .Users}} online</span>
   <span>·</span>
-  <a href="/inkay/my/account#sharing" data-i18n="online.optin">Get listed here</a>
+  <a href="/rvt/my/account#sharing" data-i18n="online.optin">Get listed here</a>
   <span class="refresh" id="refresh-label" data-i18n="my.refresh" data-i18n-args='{"n":30}'>refreshes in 30s</span>
 </div>
 {{if .Users}}<div class="grid">

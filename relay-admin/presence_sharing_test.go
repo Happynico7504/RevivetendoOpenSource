@@ -34,7 +34,7 @@ func TestPublicOnlinePage(t *testing.T) {
 
 func TestMyAccountSharingSection(t *testing.T) {
 	off := renderAccount(t, myAccountData{PNID: "Alice"})
-	mustContain(t, off, "/wsc-public/overlay?pnid=Alice", `name="overlay_online"`, `name="public_list"`, "/inkay/my/account/sharing")
+	mustContain(t, off, "/wsc-public/overlay?pnid=Alice", `name="overlay_online"`, `name="public_list"`, "/rvt/my/account/sharing")
 	mustNotContain(t, off, "checked")
 
 	on := renderAccount(t, myAccountData{PNID: "Alice", OverlayOnline: true, PublicList: true})

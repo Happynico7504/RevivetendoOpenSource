@@ -280,7 +280,7 @@ func videoChannelOwners() map[int64]int64 {
 
 func adminVideosChannel(w http.ResponseWriter, r *http.Request) {
 	redirect := func(msg string) {
-		http.Redirect(w, r, "/inkay/admin/videos/?status=channels&msg="+url.QueryEscape(msg), http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/videos/?status=channels&msg="+url.QueryEscape(msg), http.StatusSeeOther)
 	}
 	if r.Method != http.MethodPost {
 		redirect("")
@@ -342,7 +342,7 @@ func adminVideosChannel(w http.ResponseWriter, r *http.Request) {
 
 func adminVideosChannelReview(w http.ResponseWriter, r *http.Request) {
 	redirect := func(msg string) {
-		http.Redirect(w, r, "/inkay/admin/videos/?status=channels&msg="+url.QueryEscape(msg), http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/videos/?status=channels&msg="+url.QueryEscape(msg), http.StatusSeeOther)
 	}
 	if r.Method != http.MethodPost {
 		redirect("")

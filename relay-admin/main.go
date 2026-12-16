@@ -175,6 +175,9 @@ func resolveGameName(titleID int64, serverHex string) string {
 var tmplFuncs = template.FuncMap{
 	// msgKey is the i18n key of a fixed ?msg= notice ("" when it has none).
 	"msgKey": func(msg string) string { return msgKeys[msg] },
+	// supportURL is the Discord invite (paypal.go) shown as a contact link
+	// next to a handful of PayPal/gift-code error messages.
+	"supportURL": func() string { return supportDiscordURL },
 	// sportKey is the i18n key of a WSC sport name ("Bowling" -> "sport.bowling").
 	"sportKey":        func(name string) string { return "sport." + strings.ToLower(name) },
 	"wscKindLabel":    wscKindLabel,
@@ -376,6 +379,17 @@ CREATE TABLE IF NOT EXISTS patreon_pending (
 	created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- PayPal one-shot coin purchases (paypal.go). The gift code minted for a
+-- captured order lives in account-proxy's coin_gift_codes, next to the
+-- wallet tables it owns; this table is only this purchase flow's own
+-- bookkeeping of what each PayPal order was for.
+CREATE TABLE IF NOT EXISTS paypal_orders (
+	order_id   TEXT        PRIMARY KEY,
+	cents      INTEGER     NOT NULL,
+	status     TEXT        NOT NULL DEFAULT 'created',
+	created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 -- One MCP API key per account; only its SHA-256 is kept (shown once on reset).
 CREATE TABLE IF NOT EXISTS mcp_api_keys (
 	pid          BIGINT      PRIMARY KEY,
@@ -393,6 +407,33 @@ CREATE TABLE IF NOT EXISTS presence_sharing (
 	overlay_online BOOLEAN     NOT NULL DEFAULT false,
 	public_list    BOOLEAN     NOT NULL DEFAULT false,
 	updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- OAuth2 clients ("Login with Revivetendo" apps), self-registered by any
+-- player from /my/oauth-apps. client_secret_hash is SHA-256, same convention
+-- as mcp_api_keys; redirect_uris is one URI per line, matched exactly (no
+-- prefix matching) in /oauth/authorize. The reserved row client_id='dashboard'
+-- is the dashboard's own first-party client (owner_pid 0, never listed, never
+-- shown a consent screen).
+CREATE TABLE IF NOT EXISTS oauth_clients (
+	client_id             TEXT        PRIMARY KEY,
+	client_secret_hash    TEXT        NOT NULL,
+	client_secret_prefix  TEXT        NOT NULL,
+	owner_pid             BIGINT      NOT NULL,
+	name                  TEXT        NOT NULL,
+	redirect_uris         TEXT        NOT NULL,
+	is_public             BOOLEAN     NOT NULL DEFAULT false,
+	created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Per-account, per-client consent so /oauth/authorize only has to show the
+-- "this app wants to know who you are" screen once per client.
+CREATE TABLE IF NOT EXISTS oauth_consents (
+	pid        BIGINT      NOT NULL,
+	client_id  TEXT        NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+	scope      TEXT        NOT NULL,
+	granted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+	PRIMARY KEY (pid, client_id)
 );
 `
 
@@ -511,6 +552,7 @@ func main() {
 		log.Fatalf("schema: %v", err)
 	}
 	db.Exec(relaysSchema)
+	ensureDashboardOAuthClient()
 	db.Exec(`ALTER TABLE redirects ADD COLUMN IF NOT EXISTS game_server_id TEXT`)
 	db.Exec(`ALTER TABLE redirects ADD COLUMN IF NOT EXISTS port INTEGER`)
 	db.Exec(`ALTER TABLE redirects ADD COLUMN IF NOT EXISTS access_mode TEXT NOT NULL DEFAULT 'open'`)
@@ -583,10 +625,16 @@ func main() {
 	http.HandleFunc("/my/patreon/callback", myPatreonCallback)
 	http.HandleFunc("/my/patreon/unlink", myPatreonUnlink)
 	http.HandleFunc("/patreon/webhook", patreonWebhook)
+	http.HandleFunc("/buy-coins", buyCoinsHandler)
+	http.HandleFunc("/buy-coins/start", buyCoinsStart)
+	http.HandleFunc("/buy-coins/return", buyCoinsReturn)
+	http.HandleFunc("/buy-coins/cancel", buyCoinsCancel)
+	http.HandleFunc("/my/redeem", myRedeemHandler)
 	http.HandleFunc("/my/", myHandler)
 	registerBadgeEditor()
 	registerSongEditor()
 	registerVideos()
+	registerCommunityApps()
 	http.HandleFunc("/activity/random-mii", activityRandomMiiHandler)
 	http.HandleFunc("/activity/bgm.mp3", activityBGMHandler)
 	http.HandleFunc("/activity/logo.png", activityLogoHandler)
@@ -1147,6 +1195,7 @@ button.clear{padding:.3rem .8rem;border:1px solid #d4d4d8;border-radius:4px;back
 </style>
 </head>
 <body data-i18n-page-title="mk8.title">
+<p><a href="/" data-i18n="common.back">← Back</a></p>
 <h1 data-i18n="mk8.h1">Mario Kart 8 Dashboard</h1>
 {{if .Msg}}<div class="msg">{{.Msg}}</div>{{end}}
 
@@ -1534,9 +1583,9 @@ tr:last-child td{border-bottom:none}
 </style>
 </head>
 <body data-i18n-page-title="wsc.title">
+<p><a href="/" data-i18n="common.back">← Back</a></p>
 <h1 data-i18n="wsc.h1">Wii Sports Club Dashboard</h1>
 <p style="margin-bottom:1.5rem">
-  <a href="/inkay/stats/" target="_blank" data-i18n="wsc.public_stats">← Public stats</a> &nbsp;|&nbsp;
   <a href="/wsc-public/nat/" data-i18n="wsc.nat_guide">NAT type guide</a> &nbsp;|&nbsp;
   <a href="/wsc-public/overlay" target="_blank" data-i18n="wsc.overlay">Stream overlay</a>
 </p>
@@ -2344,14 +2393,14 @@ var landingTmpl = template.Must(template.New("landing").Parse(`<!DOCTYPE html>
 <meta property="og:site_name" content="Revivetendo Dashboard">
 <meta property="og:title" content="Revivetendo Dashboard">
 <meta property="og:description" content="Public Wii U and 3DS revival network — play Mario Kart 8, Wii Sports Club, Badge Arcade, Swapdoodle, Miiverse and more, built on Pretendo.">
-<meta property="og:image" content="` + siteHost + `/inkay/stats/card.svg">
+<meta property="og:image" content="` + siteHost + `/rvt/stats/card.svg">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta property="og:url" content="` + siteHost + `/">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Revivetendo Dashboard">
 <meta name="twitter:description" content="Public Wii U and 3DS revival network — play Mario Kart 8, Wii Sports Club, Badge Arcade, Swapdoodle, Miiverse and more, built on Pretendo.">
-<meta name="twitter:image" content="` + siteHost + `/inkay/stats/card.svg">
+<meta name="twitter:image" content="` + siteHost + `/rvt/stats/card.svg">
 <style>
 body{font-family:system-ui,sans-serif;max-width:640px;margin:4rem auto;padding:0 1rem;color:#222}
 h1{font-size:1.6rem;margin-bottom:.25rem}
@@ -2374,25 +2423,17 @@ tr:last-child td{border-bottom:none}
 <h1>Revivetendo Dashboard</h1>
 <p class="sub">revivetendo-dashboard.nicochristmann.net</p>
 <div class="cards">
-  <a class="card" href="/inkay/stats/">
+  <a class="card" href="/rvt/stats/">
     <h2 data-i18n="land.stats">Stats</h2>
     <p data-i18n="land.stats_desc">Connected PIDs, request history, active redirects</p>
   </a>
-  <a class="card" href="/inkay/my/">
-    <h2 data-i18n="land.my">My Status</h2>
-    <p data-i18n="land.my_desc">Your account, coins, friends, Discord link and web password — sign in with your PNID and web password</p>
+  <a class="card" href="/rvt/user">
+    <h2 data-i18n="land.user">My Account</h2>
+    <p data-i18n="land.user_desc">Your status, coins, Badge Arcade, Revivetendo TV, apps and AI tools — sign in with your PNID and web password</p>
   </a>
-  <a class="card" href="/inkay/my/badge-arcade/">
-    <h2 data-i18n="land.badges">Badge Editor</h2>
-    <p data-i18n="land.badges_desc">Design your own Badge Arcade badges and submit them for the arcade — sign in with your PNID and web password</p>
-  </a>
-  <a class="card" href="/inkay/my/videos">
-    <h2 data-i18n="land.videos">Revivetendo TV</h2>
-    <p data-i18n="land.videos_desc">Upload your own videos for the Nintendo eShop on Wii U and 3DS — staff review them before they go live</p>
-  </a>
-  <a class="card" href="/inkay/my/ai-tools">
-    <h2 data-i18n="land.ai">AI Tools (MCP)</h2>
-    <p data-i18n="land.ai_desc">Connect Claude, ChatGPT Codex, Cursor, VS Code, Gemini and other AI assistants to your Revivetendo account</p>
+  <a class="card" href="/buy-coins">
+    <h2 data-i18n="land.buycoins">Buy RevivetendoCoin</h2>
+    <p data-i18n="land.buycoins_desc">Pay with PayPal for a gift code worth coins — redeem it yourself or send it to another player</p>
   </a>
   <a class="card" href="/wsc-public/">
     <h2 data-i18n="land.wsc">WSC Status and Players/Sessions</h2>
@@ -2402,11 +2443,11 @@ tr:last-child td{border-bottom:none}
     <h2 data-i18n="land.mk8">MK8 Status and Players/Rooms</h2>
     <p data-i18n="land.mk8_desc">Live Mario Kart 8 players and active matchmaking rooms</p>
   </a>
-  <a class="card" href="/inkay/online/">
+  <a class="card" href="/rvt/online/">
     <h2 data-i18n="land.online">Who's Online</h2>
     <p data-i18n="land.online_desc">Players who share their online status, with the game they are playing right now</p>
   </a>
-  <a class="card" href="/inkay/admin/">
+  <a class="card" href="/rvt/admin/">
     <h2 data-i18n="land.admin">Admin</h2>
     <p data-i18n="land.admin_desc">Staff tools for the network — requires client certificate</p>
   </a>
@@ -2415,9 +2456,9 @@ tr:last-child td{border-bottom:none}
   <h2 data-i18n="land.api">API</h2>
   <table>
     <tr><th data-i18n="land.endpoint">Endpoint</th><th data-i18n="land.description">Description</th></tr>
-    <tr><td>GET /inkay/api/stats</td><td data-i18n="land.api_stats">Stats as JSON</td></tr>
-    <tr><td>GET /inkay/api/redirects</td><td data-i18n="land.api_redirects">Active redirects as JSON</td></tr>
-    <tr><td>GET /inkay/online/api</td><td data-i18n="land.api_online">Who's Online as JSON</td></tr>
+    <tr><td>GET /rvt/api/stats</td><td data-i18n="land.api_stats">Stats as JSON</td></tr>
+    <tr><td>GET /rvt/api/redirects</td><td data-i18n="land.api_redirects">Active redirects as JSON</td></tr>
+    <tr><td>GET /rvt/online/api</td><td data-i18n="land.api_online">Who's Online as JSON</td></tr>
   </table>
 </div>
 </body>
@@ -2447,14 +2488,14 @@ var statsTmpl = template.Must(template.New("stats").Funcs(tmplFuncs).Parse(`<!DO
 <meta property="og:site_name" content="Revivetendo Dashboard">
 <meta property="og:title" content="Revivetendo Dashboard — Live Stats">
 <meta property="og:description" content="{{.Stats.TotalPIDs}} players · {{.Stats.Requests24h}} requests today · {{.Stats.ActiveRedirects}} active servers">
-<meta property="og:image" content="{{.Host}}/inkay/stats/card.svg">
+<meta property="og:image" content="{{.Host}}/rvt/stats/card.svg">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:url" content="{{.Host}}/inkay/stats/">
+<meta property="og:url" content="{{.Host}}/rvt/stats/">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Revivetendo Dashboard — Live Stats">
 <meta name="twitter:description" content="{{.Stats.TotalPIDs}} players · {{.Stats.Requests24h}} requests today">
-<meta name="twitter:image" content="{{.Host}}/inkay/stats/card.svg">
+<meta name="twitter:image" content="{{.Host}}/rvt/stats/card.svg">
 <style>
 body{font-family:system-ui,sans-serif;max-width:900px;margin:2rem auto;padding:0 1rem;color:#222}
 h1{font-size:1.4rem;margin-bottom:1.5rem}
@@ -2471,6 +2512,7 @@ h2{font-size:1rem;margin-bottom:.75rem;margin-top:2rem}
 </style>
 </head>
 <body data-i18n-page-title="stats.title">
+<p><a href="/" data-i18n="common.back">← Back</a></p>
 <h1>Revivetendo Dashboard</h1>
 <div class="cards">
   <div class="card"><div class="num">{{.Stats.TotalPIDs}}</div><div class="label" data-i18n="stats.players">Unique players</div></div>
@@ -2631,20 +2673,21 @@ input[type=text],select{border:1px solid #d1d5db;border-radius:4px;padding:.4rem
 <h1>Revivetendo Dashboard Admin</h1>
 {{if .Msg}}<div class="msg">{{.Msg}}</div>{{end}}
 <p style="margin-bottom:1.5rem">
-  <a href="/inkay/stats/" target="_blank">← Public stats</a> &nbsp;|&nbsp;
-  <a class="dl" href="/inkay/admin/client-cert.p12" download="inkay-admin.p12">⬇ Download client cert</a> &nbsp;|&nbsp;
-  <a href="/inkay/admin/bans/">🚫 Banned users</a> &nbsp;|&nbsp;
-  <a href="/inkay/admin/mk8-whitelist/">🏎️ MK8 whitelist</a> &nbsp;|&nbsp;
-  <a href="/inkay/admin/coins/">🪙 Coins</a> &nbsp;|&nbsp;
-  <a href="/inkay/admin/relays/">🌍 Relays</a> &nbsp;|&nbsp;
-  <a href="/inkay/admin/access/">🔑 Access levels</a> &nbsp;|&nbsp;
-  <a href="/inkay/admin/spotpass-wiiu/">📢 Wii U SpotPass</a> &nbsp;|&nbsp;
-  <a href="/inkay/admin/spotpass-3ds/">📮 3DS Swapdoodle</a> &nbsp;|&nbsp;
-  <a href="/inkay/admin/spotpass-3ds-sysmsg/">📢 3DS notifications</a> &nbsp;|&nbsp;
-  <a href="/inkay/admin/badge-arcade/">🏅 Badge Arcade</a> &nbsp;|&nbsp;
-  <a href="/inkay/admin/videos/">📺 Revivetendo TV</a> &nbsp;|&nbsp;
-  <a href="/inkay/admin/rvta/">🔋 RvtA diagnostics</a> &nbsp;|&nbsp;
-  <a href="/inkay/admin/api-docs/">📖 API docs</a> &nbsp;|&nbsp;
+  <a href="/rvt/stats/" target="_blank">← Public stats</a> &nbsp;|&nbsp;
+  <a class="dl" href="/rvt/admin/client-cert.p12" download="inkay-admin.p12">⬇ Download client cert</a> &nbsp;|&nbsp;
+  <a href="/rvt/admin/bans/">🚫 Banned users</a> &nbsp;|&nbsp;
+  <a href="/rvt/admin/mk8-whitelist/">🏎️ MK8 whitelist</a> &nbsp;|&nbsp;
+  <a href="/rvt/admin/coins/">🪙 Coins</a> &nbsp;|&nbsp;
+  <a href="/rvt/admin/relays/">🌍 Relays</a> &nbsp;|&nbsp;
+  <a href="/rvt/admin/access/">🔑 Access levels</a> &nbsp;|&nbsp;
+  <a href="/rvt/admin/spotpass-wiiu/">📢 Wii U SpotPass</a> &nbsp;|&nbsp;
+  <a href="/rvt/admin/spotpass-3ds/">📮 3DS Swapdoodle</a> &nbsp;|&nbsp;
+  <a href="/rvt/admin/spotpass-3ds-sysmsg/">📢 3DS notifications</a> &nbsp;|&nbsp;
+  <a href="/rvt/admin/badge-arcade/">🏅 Badge Arcade</a> &nbsp;|&nbsp;
+  <a href="/rvt/admin/videos/">📺 Revivetendo TV</a> &nbsp;|&nbsp;
+  <a href="/rvt/admin/apps/">🧩 Community Apps</a> &nbsp;|&nbsp;
+  <a href="/rvt/admin/rvta/">🔋 RvtA diagnostics</a> &nbsp;|&nbsp;
+  <a href="/rvt/admin/api-docs/">📖 API docs</a> &nbsp;|&nbsp;
   <a href="/wsc-public/">🎳 WSC</a> &nbsp;|&nbsp;
   <a href="/mk8-public/">🏎️ MK8</a>
 </p>
@@ -2652,7 +2695,7 @@ input[type=text],select{border:1px solid #d1d5db;border-radius:4px;padding:.4rem
   <span>🔑 Client cert: <strong>{{.CertAge}}</strong>
   {{- if gt .DaysUntilRotation 0}} · rotates in <strong>{{.DaysUntilRotation}} day{{if ne .DaysUntilRotation 1}}s{{end}}</strong>
   {{- else}} · <span style="color:#dc2626">rotation overdue</span>{{end}}</span>
-  <form method="post" action="/inkay/admin/certs/rotate" style="margin:0">
+  <form method="post" action="/rvt/admin/certs/rotate" style="margin:0">
     <button class="btn-tog" type="submit" style="font-size:.8rem">Rotate now</button>
   </form>
 </div>
@@ -2687,11 +2730,11 @@ input[type=text],select{border:1px solid #d1d5db;border-radius:4px;padding:.4rem
   <td style="font-family:monospace;font-size:.8rem">{{if .Address}}{{.Address}}{{else}}—{{end}}</td>
   <td><span class="badge {{if .Enabled}}on{{else}}off{{end}}">{{if .Enabled}}enabled{{else}}disabled{{end}}</span></td>
   <td style="white-space:nowrap">
-    <form method="post" action="/inkay/admin/toggle" style="display:inline">
+    <form method="post" action="/rvt/admin/toggle" style="display:inline">
       <input type="hidden" name="id" value="{{.ID}}">
       <button class="btn-tog" type="submit">{{if .Enabled}}Disable{{else}}Enable{{end}}</button>
     </form>
-    <form method="post" action="/inkay/admin/delete" style="display:inline" onsubmit="return confirm('Delete redirect {{.ID}}?')">
+    <form method="post" action="/rvt/admin/delete" style="display:inline" onsubmit="return confirm('Delete redirect {{.ID}}?')">
       <input type="hidden" name="id" value="{{.ID}}">
       <button class="btn-del" type="submit">Delete</button>
     </form>
@@ -2703,7 +2746,7 @@ input[type=text],select{border:1px solid #d1d5db;border-radius:4px;padding:.4rem
 
 <fieldset>
 <legend>Add redirect</legend>
-<form method="post" action="/inkay/admin/add">
+<form method="post" action="/rvt/admin/add">
   <div class="row">
     <div class="field" style="max-width:120px">
       <label>Type</label>
@@ -2783,7 +2826,7 @@ func certAgeLabel(cert *AdminCert) string {
 
 func adminAdd(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Redirect(w, r, "/inkay/admin/", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/", http.StatusSeeOther)
 		return
 	}
 	rType := r.FormValue("type")
@@ -2794,7 +2837,7 @@ func adminAdd(w http.ResponseWriter, r *http.Request) {
 	toHost := r.FormValue("to_host")
 
 	if fromHost == "" || toHost == "" || (rType != "iosu" && rType != "dns") {
-		http.Redirect(w, r, "/inkay/admin/?msg=Invalid+input", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/?msg=Invalid+input", http.StatusSeeOther)
 		return
 	}
 	var addrVal, gameVal, portVal interface{}
@@ -2812,40 +2855,40 @@ func adminAdd(w http.ResponseWriter, r *http.Request) {
 	invalidateRedirectsCache()
 	if err != nil {
 		log.Printf("add redirect: %v", err)
-		http.Redirect(w, r, "/inkay/admin/?msg=DB+error", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/?msg=DB+error", http.StatusSeeOther)
 		return
 	}
-	http.Redirect(w, r, "/inkay/admin/?msg=Redirect+added", http.StatusSeeOther)
+	http.Redirect(w, r, "/rvt/admin/?msg=Redirect+added", http.StatusSeeOther)
 }
 
 func adminDelete(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Redirect(w, r, "/inkay/admin/", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/", http.StatusSeeOther)
 		return
 	}
 	id, err := strconv.Atoi(r.FormValue("id"))
 	if err != nil {
-		http.Redirect(w, r, "/inkay/admin/?msg=Invalid+ID", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/?msg=Invalid+ID", http.StatusSeeOther)
 		return
 	}
 	db.Exec(`DELETE FROM redirects WHERE id = $1`, id)
 	invalidateRedirectsCache()
-	http.Redirect(w, r, fmt.Sprintf("/inkay/admin/?msg=Deleted+%d", id), http.StatusSeeOther)
+	http.Redirect(w, r, fmt.Sprintf("/rvt/admin/?msg=Deleted+%d", id), http.StatusSeeOther)
 }
 
 func adminToggle(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Redirect(w, r, "/inkay/admin/", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/", http.StatusSeeOther)
 		return
 	}
 	id, err := strconv.Atoi(r.FormValue("id"))
 	if err != nil {
-		http.Redirect(w, r, "/inkay/admin/?msg=Invalid+ID", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/?msg=Invalid+ID", http.StatusSeeOther)
 		return
 	}
 	db.Exec(`UPDATE redirects SET enabled = NOT enabled WHERE id = $1`, id)
 	invalidateRedirectsCache()
-	http.Redirect(w, r, "/inkay/admin/", http.StatusSeeOther)
+	http.Redirect(w, r, "/rvt/admin/", http.StatusSeeOther)
 }
 
 // --- Ban management ---
@@ -2879,7 +2922,7 @@ input[type=text]{border:1px solid #d1d5db;border-radius:4px;padding:.4rem .6rem;
 </style>
 </head>
 <body>
-<p><a href="/inkay/admin/">← Back to admin</a></p>
+<p><a href="/rvt/admin/">← Back to admin</a></p>
 <h1>Banned Users</h1>
 {{if .Msg}}<div class="msg">{{.Msg}}</div>{{end}}
 <div class="note">Banned users are proxied to Pretendo's own servers instead of ours. The ban applies globally across all game servers.</div>
@@ -2892,7 +2935,7 @@ input[type=text]{border:1px solid #d1d5db;border-radius:4px;padding:.4rem .6rem;
   <td>{{if .Reason}}{{.Reason}}{{else}}<span style="color:#aaa">—</span>{{end}}</td>
   <td style="font-size:.8rem;color:#666">{{localTime .CreatedAt "datetime"}}</td>
   <td>
-    <form method="post" action="/inkay/admin/bans/remove" onsubmit="return confirm('Unban PID {{.PID}}?')">
+    <form method="post" action="/rvt/admin/bans/remove" onsubmit="return confirm('Unban PID {{.PID}}?')">
       <input type="hidden" name="pid" value="{{.PID}}">
       <button class="btn-del" type="submit">Unban</button>
     </form>
@@ -2904,7 +2947,7 @@ input[type=text]{border:1px solid #d1d5db;border-radius:4px;padding:.4rem .6rem;
 
 <fieldset>
 <legend>Ban user</legend>
-<form method="post" action="/inkay/admin/bans/add">
+<form method="post" action="/rvt/admin/bans/add">
   <div class="row">
     <div class="field" style="max-width:200px">
       <label>PID</label>
@@ -2957,7 +3000,7 @@ input[type=text],select{border:1px solid #d1d5db;border-radius:4px;padding:.4rem
 </style>
 </head>
 <body>
-<p><a href="/inkay/admin/">← Back to admin</a></p>
+<p><a href="/rvt/admin/">← Back to admin</a></p>
 <h1>Account Access Levels</h1>
 {{if .Msg}}<div class="msg">{{.Msg}}</div>{{end}}
 <div class="note">Read by account-grpc's accessLevelForPID on every login/GetUserData call - no rebuild or restart needed. 3 = developer (full admin), 2 = moderator (Juxt's accountIsModerator guard), 0/missing = normal user.</div>
@@ -2971,7 +3014,7 @@ input[type=text],select{border:1px solid #d1d5db;border-radius:4px;padding:.4rem
   <td>{{if .Note}}{{.Note}}{{else}}<span style="color:#aaa">—</span>{{end}}</td>
   <td style="font-size:.8rem;color:#666">{{localTime .UpdatedAt "datetime"}}</td>
   <td>
-    <form method="post" action="/inkay/admin/access/remove" onsubmit="return confirm('Remove access level for PID {{.PID}}? They will drop to a normal user (0).')">
+    <form method="post" action="/rvt/admin/access/remove" onsubmit="return confirm('Remove access level for PID {{.PID}}? They will drop to a normal user (0).')">
       <input type="hidden" name="pid" value="{{.PID}}">
       <button class="btn-del" type="submit">Remove</button>
     </form>
@@ -2983,7 +3026,7 @@ input[type=text],select{border:1px solid #d1d5db;border-radius:4px;padding:.4rem
 
 <fieldset>
 <legend>Grant / update access level</legend>
-<form method="post" action="/inkay/admin/access/set">
+<form method="post" action="/rvt/admin/access/set">
   <div class="row">
     <div class="field" style="max-width:200px">
       <label>PID</label>
@@ -3023,17 +3066,17 @@ func adminAccess(w http.ResponseWriter, r *http.Request) {
 
 func adminAccessSet(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Redirect(w, r, "/inkay/admin/access/", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/access/", http.StatusSeeOther)
 		return
 	}
 	pid, err := strconv.ParseInt(r.FormValue("pid"), 10, 64)
 	if err != nil || pid <= 0 {
-		http.Redirect(w, r, "/inkay/admin/access/?msg=Invalid+PID", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/access/?msg=Invalid+PID", http.StatusSeeOther)
 		return
 	}
 	level, err := strconv.Atoi(r.FormValue("level"))
 	if err != nil || (level != 2 && level != 3) {
-		http.Redirect(w, r, "/inkay/admin/access/?msg=Invalid+level", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/access/?msg=Invalid+level", http.StatusSeeOther)
 		return
 	}
 	note := r.FormValue("note")
@@ -3042,24 +3085,24 @@ func adminAccessSet(w http.ResponseWriter, r *http.Request) {
 		pid, level, note)
 	if err != nil {
 		log.Printf("access level upsert: %v", err)
-		http.Redirect(w, r, "/inkay/admin/access/?msg=DB+error", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/access/?msg=DB+error", http.StatusSeeOther)
 		return
 	}
-	http.Redirect(w, r, "/inkay/admin/access/?msg=Access+level+saved", http.StatusSeeOther)
+	http.Redirect(w, r, "/rvt/admin/access/?msg=Access+level+saved", http.StatusSeeOther)
 }
 
 func adminAccessRemove(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Redirect(w, r, "/inkay/admin/access/", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/access/", http.StatusSeeOther)
 		return
 	}
 	pid, err := strconv.ParseInt(r.FormValue("pid"), 10, 64)
 	if err != nil {
-		http.Redirect(w, r, "/inkay/admin/access/?msg=Invalid+PID", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/access/?msg=Invalid+PID", http.StatusSeeOther)
 		return
 	}
 	db.Exec(`DELETE FROM account_access_levels WHERE pid = $1`, pid)
-	http.Redirect(w, r, "/inkay/admin/access/?msg=Access+level+removed", http.StatusSeeOther)
+	http.Redirect(w, r, "/rvt/admin/access/?msg=Access+level+removed", http.StatusSeeOther)
 }
 
 type WiiUSystemMessage struct {
@@ -3125,7 +3168,7 @@ textarea{min-height:5rem;resize:vertical}
 </style>
 </head>
 <body>
-<p><a href="/inkay/admin/">← Back to admin</a></p>
+<p><a href="/rvt/admin/">← Back to admin</a></p>
 <h1>Wii U SpotPass System Messages</h1>
 {{if .Msg}}<div class="msg">{{.Msg}}</div>{{end}}
 <div class="note">Served via the console's own always-polled <code>sysmsg1</code>/<code>sysmsg2</code> BOSS tasks (Home Menu, TitleId 000500101004d100) - format confirmed against a genuine decrypted 2023 Nintendo message. Only <strong>active</strong> messages are sent; consoles pick these up on their next SpotPass check, no rebuild or restart needed.</div>
@@ -3140,11 +3183,11 @@ textarea{min-height:5rem;resize:vertical}
   <td>{{if .Active}}<span class="badge badge-active">Active</span>{{else}}<span class="badge badge-inactive">Inactive</span>{{end}}</td>
   <td style="font-size:.8rem;color:#666">{{localTime .CreatedAt "datetime"}}</td>
   <td>
-    <form method="post" action="/inkay/admin/spotpass-wiiu/toggle" style="display:inline">
+    <form method="post" action="/rvt/admin/spotpass-wiiu/toggle" style="display:inline">
       <input type="hidden" name="id" value="{{.ID}}">
       <button class="btn-toggle" type="submit">{{if .Active}}Deactivate{{else}}Activate{{end}}</button>
     </form>
-    <form method="post" action="/inkay/admin/spotpass-wiiu/remove" style="display:inline" onsubmit="return confirm('Delete this message permanently?')">
+    <form method="post" action="/rvt/admin/spotpass-wiiu/remove" style="display:inline" onsubmit="return confirm('Delete this message permanently?')">
       <input type="hidden" name="id" value="{{.ID}}">
       <button class="btn-del" type="submit">Delete</button>
     </form>
@@ -3156,7 +3199,7 @@ textarea{min-height:5rem;resize:vertical}
 
 <fieldset>
 <legend>Send a new system message</legend>
-<form method="post" action="/inkay/admin/spotpass-wiiu/add">
+<form method="post" action="/rvt/admin/spotpass-wiiu/add">
   <div class="field">
     <label>Subject</label>
     <input type="text" name="subject" placeholder="Nintendo eShop" required>
@@ -3193,7 +3236,7 @@ func adminSpotpassWiiU(w http.ResponseWriter, r *http.Request) {
 
 func adminSpotpassWiiUAdd(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Redirect(w, r, "/inkay/admin/spotpass-wiiu/", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/spotpass-wiiu/", http.StatusSeeOther)
 		return
 	}
 	subject := strings.TrimSpace(r.FormValue("subject"))
@@ -3217,45 +3260,45 @@ func adminSpotpassWiiUAdd(w http.ResponseWriter, r *http.Request) {
 		region = ""
 	}
 	if subject == "" || body == "" {
-		http.Redirect(w, r, "/inkay/admin/spotpass-wiiu/?msg=Subject+and+body+are+required", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/spotpass-wiiu/?msg=Subject+and+body+are+required", http.StatusSeeOther)
 		return
 	}
 	_, err := db.Exec(`INSERT INTO wiiu_system_messages (subject, body, title_id, high_priority, region, active) VALUES ($1, $2, $3, $4, $5, true)`,
 		subject, body, titleID, highPriority, region)
 	if err != nil {
 		log.Printf("wiiu system message insert: %v", err)
-		http.Redirect(w, r, "/inkay/admin/spotpass-wiiu/?msg=DB+error", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/spotpass-wiiu/?msg=DB+error", http.StatusSeeOther)
 		return
 	}
-	http.Redirect(w, r, "/inkay/admin/spotpass-wiiu/?msg=Message+sent", http.StatusSeeOther)
+	http.Redirect(w, r, "/rvt/admin/spotpass-wiiu/?msg=Message+sent", http.StatusSeeOther)
 }
 
 func adminSpotpassWiiUToggle(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Redirect(w, r, "/inkay/admin/spotpass-wiiu/", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/spotpass-wiiu/", http.StatusSeeOther)
 		return
 	}
 	id, err := strconv.Atoi(r.FormValue("id"))
 	if err != nil {
-		http.Redirect(w, r, "/inkay/admin/spotpass-wiiu/?msg=Invalid+ID", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/spotpass-wiiu/?msg=Invalid+ID", http.StatusSeeOther)
 		return
 	}
 	db.Exec(`UPDATE wiiu_system_messages SET active = NOT active WHERE id = $1`, id)
-	http.Redirect(w, r, "/inkay/admin/spotpass-wiiu/?msg=Updated", http.StatusSeeOther)
+	http.Redirect(w, r, "/rvt/admin/spotpass-wiiu/?msg=Updated", http.StatusSeeOther)
 }
 
 func adminSpotpassWiiURemove(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Redirect(w, r, "/inkay/admin/spotpass-wiiu/", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/spotpass-wiiu/", http.StatusSeeOther)
 		return
 	}
 	id, err := strconv.Atoi(r.FormValue("id"))
 	if err != nil {
-		http.Redirect(w, r, "/inkay/admin/spotpass-wiiu/?msg=Invalid+ID", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/spotpass-wiiu/?msg=Invalid+ID", http.StatusSeeOther)
 		return
 	}
 	db.Exec(`DELETE FROM wiiu_system_messages WHERE id = $1`, id)
-	http.Redirect(w, r, "/inkay/admin/spotpass-wiiu/?msg=Message+deleted", http.StatusSeeOther)
+	http.Redirect(w, r, "/rvt/admin/spotpass-wiiu/?msg=Message+deleted", http.StatusSeeOther)
 }
 
 func all3DSSystemMessages() []WiiUSystemMessage {
@@ -3312,7 +3355,7 @@ textarea{min-height:5rem;resize:vertical}
 </style>
 </head>
 <body>
-<p><a href="/inkay/admin/">← Back to admin</a></p>
+<p><a href="/rvt/admin/">← Back to admin</a></p>
 <h1>3DS HOME Menu Notifications</h1>
 {{if .Msg}}<div class="msg">{{.Msg}}</div>{{end}}
 <div class="note">Shown as a HOME Menu notification. The format comes from Nintendo's own notifications in Swapdoodle's SpotPass files: each active message rides along in Swapdoodle's <code>RNG_NT1</code> file and in <code>NZOffPg</code>, which every 3DS polls. Consoles pick it up on their next SpotPass check and show each message once; no rebuild or restart needed. The subject is cut to 31 characters.</div>
@@ -3327,11 +3370,11 @@ textarea{min-height:5rem;resize:vertical}
   <td>{{if .Active}}<span class="badge badge-active">Active</span>{{else}}<span class="badge badge-inactive">Inactive</span>{{end}}</td>
   <td style="font-size:.8rem;color:#666">{{localTime .CreatedAt "datetime"}}</td>
   <td>
-    <form method="post" action="/inkay/admin/spotpass-3ds-sysmsg/toggle" style="display:inline">
+    <form method="post" action="/rvt/admin/spotpass-3ds-sysmsg/toggle" style="display:inline">
       <input type="hidden" name="id" value="{{.ID}}">
       <button class="btn-toggle" type="submit">{{if .Active}}Deactivate{{else}}Activate{{end}}</button>
     </form>
-    <form method="post" action="/inkay/admin/spotpass-3ds-sysmsg/remove" style="display:inline" onsubmit="return confirm('Delete this message permanently?')">
+    <form method="post" action="/rvt/admin/spotpass-3ds-sysmsg/remove" style="display:inline" onsubmit="return confirm('Delete this message permanently?')">
       <input type="hidden" name="id" value="{{.ID}}">
       <button class="btn-del" type="submit">Delete</button>
     </form>
@@ -3343,7 +3386,7 @@ textarea{min-height:5rem;resize:vertical}
 
 <fieldset>
 <legend>Send a new system message</legend>
-<form method="post" action="/inkay/admin/spotpass-3ds-sysmsg/add">
+<form method="post" action="/rvt/admin/spotpass-3ds-sysmsg/add">
   <div class="field">
     <label>Subject</label>
     <input type="text" name="subject" placeholder="Nintendo eShop" maxlength="31" required>
@@ -3380,7 +3423,7 @@ func adminSpotpass3DSSysMsg(w http.ResponseWriter, r *http.Request) {
 
 func adminSpotpass3DSSysMsgAdd(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Redirect(w, r, "/inkay/admin/spotpass-3ds-sysmsg/", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/spotpass-3ds-sysmsg/", http.StatusSeeOther)
 		return
 	}
 	subject := strings.TrimSpace(r.FormValue("subject"))
@@ -3395,45 +3438,45 @@ func adminSpotpass3DSSysMsgAdd(w http.ResponseWriter, r *http.Request) {
 		region = ""
 	}
 	if subject == "" || body == "" {
-		http.Redirect(w, r, "/inkay/admin/spotpass-3ds-sysmsg/?msg=Subject+and+body+are+required", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/spotpass-3ds-sysmsg/?msg=Subject+and+body+are+required", http.StatusSeeOther)
 		return
 	}
 	_, err := db.Exec(`INSERT INTO n3ds_system_messages (subject, body, title_id, high_priority, region, active) VALUES ($1, $2, $3, $4, $5, true)`,
 		subject, body, titleID, highPriority, region)
 	if err != nil {
 		log.Printf("3ds system message insert: %v", err)
-		http.Redirect(w, r, "/inkay/admin/spotpass-3ds-sysmsg/?msg=DB+error", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/spotpass-3ds-sysmsg/?msg=DB+error", http.StatusSeeOther)
 		return
 	}
-	http.Redirect(w, r, "/inkay/admin/spotpass-3ds-sysmsg/?msg=Message+sent", http.StatusSeeOther)
+	http.Redirect(w, r, "/rvt/admin/spotpass-3ds-sysmsg/?msg=Message+sent", http.StatusSeeOther)
 }
 
 func adminSpotpass3DSSysMsgToggle(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Redirect(w, r, "/inkay/admin/spotpass-3ds-sysmsg/", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/spotpass-3ds-sysmsg/", http.StatusSeeOther)
 		return
 	}
 	id, err := strconv.Atoi(r.FormValue("id"))
 	if err != nil {
-		http.Redirect(w, r, "/inkay/admin/spotpass-3ds-sysmsg/?msg=Invalid+ID", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/spotpass-3ds-sysmsg/?msg=Invalid+ID", http.StatusSeeOther)
 		return
 	}
 	db.Exec(`UPDATE n3ds_system_messages SET active = NOT active WHERE id = $1`, id)
-	http.Redirect(w, r, "/inkay/admin/spotpass-3ds-sysmsg/?msg=Updated", http.StatusSeeOther)
+	http.Redirect(w, r, "/rvt/admin/spotpass-3ds-sysmsg/?msg=Updated", http.StatusSeeOther)
 }
 
 func adminSpotpass3DSSysMsgRemove(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Redirect(w, r, "/inkay/admin/spotpass-3ds-sysmsg/", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/spotpass-3ds-sysmsg/", http.StatusSeeOther)
 		return
 	}
 	id, err := strconv.Atoi(r.FormValue("id"))
 	if err != nil {
-		http.Redirect(w, r, "/inkay/admin/spotpass-3ds-sysmsg/?msg=Invalid+ID", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/spotpass-3ds-sysmsg/?msg=Invalid+ID", http.StatusSeeOther)
 		return
 	}
 	db.Exec(`DELETE FROM n3ds_system_messages WHERE id = $1`, id)
-	http.Redirect(w, r, "/inkay/admin/spotpass-3ds-sysmsg/?msg=Message+deleted", http.StatusSeeOther)
+	http.Redirect(w, r, "/rvt/admin/spotpass-3ds-sysmsg/?msg=Message+deleted", http.StatusSeeOther)
 }
 
 type SwapdoodleNote struct {
@@ -3586,9 +3629,9 @@ td{padding:.4rem .6rem;border-bottom:1px solid #f0f0f0}
 </style>
 </head>
 <body>
-<p><a href="/inkay/admin/spotpass-3ds/">← Back to Swapdoodle notes</a></p>
+<p><a href="/rvt/admin/spotpass-3ds/">← Back to Swapdoodle notes</a></p>
 <h1>Note <span class="mono">{{.DataID}}</span></h1>
-{{if .NoteID}}<p>Note ID <span class="mono">{{.NoteID}}</span> &middot; <a href="/inkay/admin/spotpass-3ds/raw?note_id={{.NoteID}}">Download raw object</a></p>{{end}}
+{{if .NoteID}}<p>Note ID <span class="mono">{{.NoteID}}</span> &middot; <a href="/rvt/admin/spotpass-3ds/raw?note_id={{.NoteID}}">Download raw object</a></p>{{end}}
 
 {{if .DetailErr}}<div class="err">Couldn't load note content: {{.DetailErr}}</div>{{end}}
 
@@ -3621,7 +3664,7 @@ td{padding:.4rem .6rem;border-bottom:1px solid #f0f0f0}
 <h2>{{.Detail.PageCount}} page{{if ne .Detail.PageCount 1}}s{{end}}, {{.Detail.TotalSize}} bytes total</h2>
 <div class="thumbs">
 {{range $i, $points := .Detail.PointsPerPage}}
-<figure><img src="/inkay/admin/spotpass-3ds/thumbnail/{{$.DataID}}/{{$i}}" alt="page {{$i}}" onerror="this.style.display='none'"><figcaption>page {{add1 $i}}, {{$points}} pts</figcaption></figure>
+<figure><img src="/rvt/admin/spotpass-3ds/thumbnail/{{$.DataID}}/{{$i}}" alt="page {{$i}}" onerror="this.style.display='none'"><figcaption>page {{add1 $i}}, {{$points}} pts</figcaption></figure>
 {{end}}
 </div>
 </div>
@@ -3689,11 +3732,11 @@ tr.note-row:hover{background:#fafafa}
 </style>
 </head>
 <body>
-<p><a href="/inkay/admin/">← Back to admin</a></p>
+<p><a href="/rvt/admin/">← Back to admin</a></p>
 <h1>Swapdoodle SpotPass Notes</h1>
 {{if .Msg}}<div class="msg">{{.Msg}}</div>{{end}}
 {{if .Err}}<div class="err">{{.Err}}</div>{{end}}
-<form method="get" action="/inkay/admin/spotpass-3ds/lookup" style="margin-bottom:1.5rem">
+<form method="get" action="/rvt/admin/spotpass-3ds/lookup" style="margin-bottom:1.5rem">
 <fieldset style="margin-bottom:0">
 <legend>Look up a reported note</legend>
 <div class="row">
@@ -3707,7 +3750,7 @@ tr.note-row:hover{background:#fafafa}
 <table>
 <tr><th>DataID</th><th>Sender</th><th>Recipient</th><th>Size</th><th>Status</th><th>Received</th><th>Created</th></tr>
 {{range .Notes}}
-<tr class="note-row" onclick="location.href='/inkay/admin/spotpass-3ds/note/{{.DataID}}'">
+<tr class="note-row" onclick="location.href='/rvt/admin/spotpass-3ds/note/{{.DataID}}'">
   <td class="mono">{{.DataID}}</td>
   <td><div class="who"><img class="mii-mini" src="https://sos-de-fra-1.exo.io/revivetendo-data/mii/{{.OwnerPID}}/normal_face.png" alt="" onerror="this.style.display='none'">{{if .OwnerPNID}}<strong>{{.OwnerPNID}}</strong><br><span class="mono" style="color:#999">{{.OwnerPID}}</span>{{else}}<span class="mono">{{.OwnerPID}}</span>{{end}}</div></td>
   <td>{{if .RecipientPID}}<div class="who"><img class="mii-mini" src="https://sos-de-fra-1.exo.io/revivetendo-data/mii/{{.RecipientPID}}/normal_face.png" alt="" onerror="this.style.display='none'">{{if .RecipientPNID}}<strong>{{.RecipientPNID}}</strong><br><span class="mono" style="color:#999">{{.RecipientPID}}</span>{{else}}<span class="mono">{{.RecipientPID}}</span>{{end}}</div>{{else}}<span style="color:#aaa">—</span>{{end}}</td>
@@ -3854,7 +3897,7 @@ func adminBans(w http.ResponseWriter, r *http.Request) {
 
 func adminBanAdd(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Redirect(w, r, "/inkay/admin/bans/", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/bans/", http.StatusSeeOther)
 		return
 	}
 	pidStr := r.FormValue("pid")
@@ -3862,7 +3905,7 @@ func adminBanAdd(w http.ResponseWriter, r *http.Request) {
 
 	pid, err := strconv.ParseInt(pidStr, 10, 64)
 	if err != nil || pid <= 0 {
-		http.Redirect(w, r, "/inkay/admin/bans/?msg=Invalid+PID", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/bans/?msg=Invalid+PID", http.StatusSeeOther)
 		return
 	}
 	var reasonVal interface{}
@@ -3874,26 +3917,26 @@ func adminBanAdd(w http.ResponseWriter, r *http.Request) {
 	announceInvalidation("bans")
 	if err != nil {
 		log.Printf("ban insert: %v", err)
-		http.Redirect(w, r, "/inkay/admin/bans/?msg=DB+error", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/bans/?msg=DB+error", http.StatusSeeOther)
 		return
 	}
-	http.Redirect(w, r, "/inkay/admin/bans/?msg=User+banned", http.StatusSeeOther)
+	http.Redirect(w, r, "/rvt/admin/bans/?msg=User+banned", http.StatusSeeOther)
 }
 
 func adminBanRemove(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Redirect(w, r, "/inkay/admin/bans/", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/bans/", http.StatusSeeOther)
 		return
 	}
 	pidStr := r.FormValue("pid")
 	pid, err := strconv.ParseInt(pidStr, 10, 64)
 	if err != nil {
-		http.Redirect(w, r, "/inkay/admin/bans/?msg=Invalid+PID", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/bans/?msg=Invalid+PID", http.StatusSeeOther)
 		return
 	}
 	db.Exec(`DELETE FROM banned_users WHERE pid = $1`, pid)
 	announceInvalidation("bans")
-	http.Redirect(w, r, "/inkay/admin/bans/?msg=User+unbanned", http.StatusSeeOther)
+	http.Redirect(w, r, "/rvt/admin/bans/?msg=User+unbanned", http.StatusSeeOther)
 }
 
 func adminClientCert(w http.ResponseWriter, r *http.Request) {
@@ -3915,15 +3958,15 @@ func adminClientCert(w http.ResponseWriter, r *http.Request) {
 
 func adminCertsRotate(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Redirect(w, r, "/inkay/admin/", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/", http.StatusSeeOther)
 		return
 	}
 	if err := rotateCert(); err != nil {
 		log.Printf("manual rotate: %v", err)
-		http.Redirect(w, r, "/inkay/admin/?msg=Rotation+failed:+"+err.Error(), http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/?msg=Rotation+failed:+"+err.Error(), http.StatusSeeOther)
 		return
 	}
-	http.Redirect(w, r, "/inkay/admin/?msg=New+cert+generated+—+re-download+client-cert.p12", http.StatusSeeOther)
+	http.Redirect(w, r, "/rvt/admin/?msg=New+cert+generated+—+re-download+client-cert.p12", http.StatusSeeOther)
 }
 
 // --- JSON admin API (for local scripting) ---
@@ -4006,15 +4049,15 @@ dd{margin:.15rem 0 0;font-size:.85rem;color:#555}
 </style>
 </head>
 <body>
-<p><a href="/inkay/admin/">← Back to admin</a></p>
+<p><a href="/rvt/admin/">← Back to admin</a></p>
 <h1>Admin JSON API</h1>
 
-<p>Every route below lives under <code>/admin/api/v1/</code> (reachable externally at <code>https://revivetendo-dashboard.nicochristmann.net/inkay/admin/api/v1/...</code>) plus two additional read-only routes under <code>/admin/spotpass-3ds/</code>. This is the same API the Android admin app used before it moved to embedding the HTML admin panel directly in a WebView - it's kept fully intact specifically so it stays a stable way to script things locally (curl, a Python script, etc.) regardless of what the browser/app UI looks like.</p>
+<p>Every route below lives under <code>/admin/api/v1/</code> (reachable externally at <code>https://revivetendo-dashboard.nicochristmann.net/rvt/admin/api/v1/...</code>) plus two additional read-only routes under <code>/admin/spotpass-3ds/</code>. This is the same API the Android admin app used before it moved to embedding the HTML admin panel directly in a WebView - it's kept fully intact specifically so it stays a stable way to script things locally (curl, a Python script, etc.) regardless of what the browser/app UI looks like.</p>
 
 <div class="note">
-<strong>Authentication:</strong> every route here requires the same mTLS client certificate as the HTML admin panel (see <a href="/inkay/admin/client-cert.p12">Download client cert</a> on the admin home page). With curl:
+<strong>Authentication:</strong> every route here requires the same mTLS client certificate as the HTML admin panel (see <a href="/rvt/admin/client-cert.p12">Download client cert</a> on the admin home page). With curl:
 <pre>curl --cert-type P12 --cert inkay-admin.p12: \
-  https://revivetendo-dashboard.nicochristmann.net/inkay/admin/api/v1/ping</pre>
+  https://revivetendo-dashboard.nicochristmann.net/rvt/admin/api/v1/ping</pre>
 (trailing colon after the filename = empty PKCS12 password, matching how this cert is issued). If you'd rather use a separate cert/key pair, any client cert signed by this deployment's admin CA works the same way over plain HTTPS to relay-admin directly, without the Apache2 hop.
 </div>
 
@@ -4390,14 +4433,14 @@ button.danger{color:#991b1b;border-color:#fca5a5}
 <p style="color:#666;font-size:.9rem">
   Access mode: <span class="badge {{if eq .AccessMode "whitelist"}}on{{else}}off{{end}}">{{.AccessMode}}</span>
   {{if eq .AccessMode "whitelist"}}
-  <form class="inline" method="post" action="/inkay/admin/mk8-whitelist/mode"><input type="hidden" name="mode" value="open"><button type="submit">Switch to open (anyone redirected)</button></form>
+  <form class="inline" method="post" action="/rvt/admin/mk8-whitelist/mode"><input type="hidden" name="mode" value="open"><button type="submit">Switch to open (anyone redirected)</button></form>
   {{else}}
-  <form class="inline" method="post" action="/inkay/admin/mk8-whitelist/mode"><input type="hidden" name="mode" value="whitelist"><button type="submit">Switch to whitelist (only listed PIDs)</button></form>
+  <form class="inline" method="post" action="/rvt/admin/mk8-whitelist/mode"><input type="hidden" name="mode" value="whitelist"><button type="submit">Switch to whitelist (only listed PIDs)</button></form>
   {{end}}
 </p>
 {{if .Msg}}<p class="msg">{{.Msg}}</p>{{end}}
 
-<form method="post" action="/inkay/admin/mk8-whitelist/add" style="margin-bottom:1.5rem">
+<form method="post" action="/rvt/admin/mk8-whitelist/add" style="margin-bottom:1.5rem">
   <input type="text" name="pid" placeholder="PID or PNID" required>
   <input type="text" name="note" placeholder="Note (optional, e.g. streamer name)">
   <button type="submit">Add</button>
@@ -4411,7 +4454,7 @@ button.danger{color:#991b1b;border-color:#fca5a5}
   <td class="mono">{{.PID}}</td>
   <td>{{.Note}}</td>
   <td class="mono" style="white-space:nowrap">{{.AddedAt.Format "2006-01-02 15:04"}} UTC</td>
-  <td><form method="post" action="/inkay/admin/mk8-whitelist/remove"><input type="hidden" name="pid" value="{{.PID}}"><button type="submit" class="danger">Remove</button></form></td>
+  <td><form method="post" action="/rvt/admin/mk8-whitelist/remove"><input type="hidden" name="pid" value="{{.PID}}"><button type="submit" class="danger">Remove</button></form></td>
 </tr>
 {{end}}
 </table>
@@ -4450,54 +4493,54 @@ func resolvePIDOrPNID(input string) (int64, error) {
 
 func adminMK8WhitelistAdd(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Redirect(w, r, "/inkay/admin/mk8-whitelist/", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/mk8-whitelist/", http.StatusSeeOther)
 		return
 	}
 	pid, err := resolvePIDOrPNID(r.FormValue("pid"))
 	if err != nil {
-		http.Redirect(w, r, "/inkay/admin/mk8-whitelist/?msg="+url.QueryEscape(err.Error()), http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/mk8-whitelist/?msg="+url.QueryEscape(err.Error()), http.StatusSeeOther)
 		return
 	}
 	_, err = db.Exec(`INSERT INTO mk8_whitelist (pid, note) VALUES ($1, $2) ON CONFLICT (pid) DO UPDATE SET note = EXCLUDED.note`,
 		pid, r.FormValue("note"))
 	if err != nil {
 		log.Printf("mk8 whitelist add: %v", err)
-		http.Redirect(w, r, "/inkay/admin/mk8-whitelist/?msg=DB+error", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/mk8-whitelist/?msg=DB+error", http.StatusSeeOther)
 		return
 	}
-	http.Redirect(w, r, "/inkay/admin/mk8-whitelist/?msg=Added", http.StatusSeeOther)
+	http.Redirect(w, r, "/rvt/admin/mk8-whitelist/?msg=Added", http.StatusSeeOther)
 }
 
 func adminMK8WhitelistRemove(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Redirect(w, r, "/inkay/admin/mk8-whitelist/", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/mk8-whitelist/", http.StatusSeeOther)
 		return
 	}
 	pid, err := strconv.ParseInt(r.FormValue("pid"), 10, 64)
 	if err != nil {
-		http.Redirect(w, r, "/inkay/admin/mk8-whitelist/?msg=Invalid+PID", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/mk8-whitelist/?msg=Invalid+PID", http.StatusSeeOther)
 		return
 	}
 	db.Exec(`DELETE FROM mk8_whitelist WHERE pid = $1`, pid)
-	http.Redirect(w, r, "/inkay/admin/mk8-whitelist/?msg=Removed", http.StatusSeeOther)
+	http.Redirect(w, r, "/rvt/admin/mk8-whitelist/?msg=Removed", http.StatusSeeOther)
 }
 
 func adminMK8WhitelistSetMode(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Redirect(w, r, "/inkay/admin/mk8-whitelist/", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/mk8-whitelist/", http.StatusSeeOther)
 		return
 	}
 	mode := r.FormValue("mode")
 	if mode != "open" && mode != "whitelist" {
-		http.Redirect(w, r, "/inkay/admin/mk8-whitelist/?msg=Invalid+mode", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/mk8-whitelist/?msg=Invalid+mode", http.StatusSeeOther)
 		return
 	}
 	if err := setMK8AccessMode(mode); err != nil {
 		log.Printf("mk8 access mode: %v", err)
-		http.Redirect(w, r, "/inkay/admin/mk8-whitelist/?msg=DB+error", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/mk8-whitelist/?msg=DB+error", http.StatusSeeOther)
 		return
 	}
-	http.Redirect(w, r, "/inkay/admin/mk8-whitelist/?msg=Access+mode+set+to+"+mode, http.StatusSeeOther)
+	http.Redirect(w, r, "/rvt/admin/mk8-whitelist/?msg=Access+mode+set+to+"+mode, http.StatusSeeOther)
 }
 
 func apiV1MK8Whitelist(w http.ResponseWriter, r *http.Request) {
@@ -4743,15 +4786,12 @@ func apiV1Spotpass3DSNotes(w http.ResponseWriter, r *http.Request) {
 // entries on its own, only losing them on a process restart - which in
 // practice logged every dashboard user out on every deploy. 30 days is a
 // generous "stay logged in" duration that now actually survives restarts.
+//
+// Login itself (2026-12-16) now goes through oauthIssueFirstPartyToken,
+// which uses this same TTL - the my_session cookie's value is an OAuth
+// access token tagged to the reserved "dashboard" client, not a bespoke
+// session format, so there is one token mechanism, not two. See oauth.go.
 const mySessionTTL = 30 * 24 * time.Hour
-
-func myNewSession(pid int64) string {
-	b := make([]byte, 16)
-	rand.Read(b)
-	token := hex.EncodeToString(b)
-	runtimeCacheSet(context.Background(), "mysession:"+token, strconv.FormatInt(pid, 10), mySessionTTL)
-	return token
-}
 
 func mySessionPID(r *http.Request) (int64, bool) {
 	// MCP tools call the /my/ handlers in-process as the API key's account (mcpDispatch).
@@ -4762,15 +4802,11 @@ func mySessionPID(r *http.Request) (int64, bool) {
 	if err != nil {
 		return 0, false
 	}
-	v, ok := runtimeCacheGet(context.Background(), "mysession:"+c.Value)
+	data, ok := oauthLookupAccessToken(c.Value)
 	if !ok {
 		return 0, false
 	}
-	pid, err := strconv.ParseInt(v, 10, 64)
-	if err != nil {
-		return 0, false
-	}
-	return pid, true
+	return data.PID, true
 }
 
 type myFriendEntry struct {
@@ -4791,6 +4827,14 @@ type myLoginData struct {
 	HelpText  string
 	HelpKey   string
 	PNID      string
+	// Next, when set, is where to send the browser after a successful
+	// login instead of /rvt/my/ - used by /oauth/authorize to resume the
+	// authorization request once the player has signed in. Only ever set
+	// to a validated "/oauth/authorize?..." path (see oauthSafeNext), so
+	// html/template's contextual auto-escaping of the query value here is
+	// the only thing standing between this and an open redirect, which is
+	// why that validation happens before Next is ever set, not after.
+	Next string
 }
 
 // loginError is a login failure message with its i18n key.
@@ -4880,24 +4924,24 @@ h1{font-size:1.4rem;margin-bottom:.5rem}
     <h2 data-i18n="disc.rp">Rich Presence</h2>
     {{if .PresenceOn}}
     <p data-i18n="disc.rp_on">On: while your console is online on Revivetendo, your Discord profile shows the game you're playing.</p>
-    <form method="post" action="/inkay/my/discord/presence/unlink"><button class="btn-sm" type="submit" data-i18n="disc.rp_turn_off">Turn off</button></form>
+    <form method="post" action="/rvt/my/discord/presence/unlink"><button class="btn-sm" type="submit" data-i18n="disc.rp_turn_off">Turn off</button></form>
     {{else}}
     <p data-i18n="disc.rp_off">Show the game you're playing on Revivetendo on your Discord profile. Sign in to Discord with the account linked above.</p>
-    <form method="post" action="/inkay/my/discord/presence/start"><button class="btn" type="submit" data-i18n="disc.rp_turn_on">Turn on Rich Presence</button></form>
+    <form method="post" action="/rvt/my/discord/presence/start"><button class="btn" type="submit" data-i18n="disc.rp_turn_on">Turn on Rich Presence</button></form>
     {{end}}
   </div>
   {{end}}
   {{end}}
   <p style="color:#a1a1aa;font-size:.88rem;margin-bottom:.8rem"><span data-i18n="disc.signed_in">Signed in as</span> <strong>{{.PNID}}</strong></p>
   <div class="code-box">{{.Code}}</div>
-  <p class="expiry"><span data-i18n="disc.expires">Expires in</span> {{.ExpiresIn}} · <a href="/inkay/my/discord" style="color:#a78bfa" data-i18n="disc.refresh">Refresh</a></p>
+  <p class="expiry"><span data-i18n="disc.expires">Expires in</span> {{.ExpiresIn}} · <a href="/rvt/my/discord" style="color:#a78bfa" data-i18n="disc.refresh">Refresh</a></p>
   <ol class="steps">
     <li data-i18n="disc.step1">Join the Revivetendo Discord server</li>
     <li><span data-i18n="disc.step2">Run the slash command:</span><br><code>/link_pnid {{.Code}}</code></li>
     <li data-i18n="disc.step3">Done! You can now use <code>/reset_web_password</code>, and Wii U owners get call notifications as Discord DMs.</li>
   </ol>
-  <a class="btn-sm" href="/inkay/my/" data-i18n="nav.back_my">← Back to My Status</a>
-  <a class="btn-sm" href="/inkay/my/logout" style="margin-left:.4rem" data-i18n="nav.signout">Sign out</a>
+  <a class="btn-sm" href="/rvt/user" data-i18n="user.back_landing">← Back to the dashboard</a>
+  <a class="btn-sm" href="/rvt/my/logout" style="margin-left:.4rem" data-i18n="nav.signout">Sign out</a>
 </div>
 </body>
 </html>`))
@@ -4926,7 +4970,7 @@ func discordIDForPNID(pnid string) string {
 func myDiscordHandler(w http.ResponseWriter, r *http.Request) {
 	pid, ok := mySessionPID(r)
 	if !ok {
-		http.Redirect(w, r, "/inkay/my/login", http.StatusFound)
+		http.Redirect(w, r, "/rvt/my/login", http.StatusFound)
 		return
 	}
 
@@ -5002,7 +5046,7 @@ button.submit:hover{background:#4f46e5}
 <h1 data-i18n="land.my">My Status</h1>
 <p class="sub" data-i18n="login.sub">Sign in with your PNID and web password.</p>
 {{if .Error}}<div class="error"><span data-i18n="{{.ErrorKey}}"{{if .ErrorArgs}} data-i18n-args="{{.ErrorArgs}}"{{end}}>{{.Error}}</span>{{if .HelpLink}}<br><a href="{{.HelpLink}}" data-i18n="{{.HelpKey}}">{{.HelpText}}</a>{{end}}</div>{{end}}
-<form method="post" action="/inkay/my/login">
+<form method="post" action="/rvt/my/login{{if .Next}}?next={{.Next}}{{end}}">
   <label for="pnid">PNID</label>
   <input id="pnid" type="text" name="pnid" autocomplete="username" value="{{.PNID}}" required>
   <label for="password" data-i18n="login.password">Web Password</label>
@@ -5052,24 +5096,15 @@ button.logout-btn{background:none;border:none;color:#dc2626;font-size:.875rem;cu
 </head>
 <body data-i18n-page-title="my.title">
 <div class="nav" data-lang-slot>
-  <a href="/" data-i18n="common.back">← Back</a>
+  <a href="/rvt/user" data-i18n="user.back_landing">← Back to the dashboard</a>
   <span style="color:#d1d5db">|</span>
-  <a href="/inkay/my/patreon" data-i18n="nav.coins">🪙 Coins &amp; Patreon</a>
-  <span style="color:#d1d5db">|</span>
-  <a href="/inkay/my/videos" data-i18n="nav.videos">📺 Videos</a>
-  <span style="color:#d1d5db">|</span>
-  <a href="/inkay/my/account" data-i18n="nav.account">Account</a>
-  <span style="color:#d1d5db">|</span>
-  <a href="/inkay/my/ai-tools" data-i18n="nav.ai">🤖 AI Tools</a>
-  <span style="color:#d1d5db">|</span>
-  <a href="/inkay/my/discord">Discord{{if .DiscordLinked}} ✓{{end}}</a>
-  <span style="color:#d1d5db">|</span>
-  <form class="logout-form" method="post" action="/inkay/my/logout">
+  <form class="logout-form" method="post" action="/rvt/my/logout">
     <button class="logout-btn" type="submit" data-i18n="nav.signout">Sign out</button>
   </form>
   {{if .ShowWiiU}}<span class="refresh" id="refresh-label" data-i18n="my.refresh" data-i18n-args='{"n":30}'>refreshes in 30s</span>{{end}}
 </div>
 <h1 data-i18n="land.my">My Status</h1>
+{{if .DiscordLinked}}<p class="sub" style="margin:-.3rem 0 .8rem"><a href="/rvt/my/discord" data-i18n="my.discord_linked">✓ Discord linked</a></p>{{end}}
 <div class="me">
   <img class="mii" src="https://sos-de-fra-1.exo.io/olv-data/mii/{{.PID}}/normal_face.png" alt="" onerror="this.style.display='none'">
   <div class="me-info">
@@ -5087,7 +5122,7 @@ button.logout-btn{background:none;border:none;color:#dc2626;font-size:.875rem;cu
 <div class="me">
   <div class="me-info">
     <div class="me-name">{{.WalletBalance}} RevivetendoCoin</div>
-    <div class="me-pnid" data-i18n="my.wallet">Badge Arcade wallet · <a href="/inkay/my/patreon">manage coins</a></div>
+    <div class="me-pnid" data-i18n="my.wallet">Badge Arcade wallet · <a href="/rvt/my/patreon">manage coins</a></div>
   </div>
 </div>
 {{end}}
@@ -5247,14 +5282,16 @@ func loadMyStatus(pid int64) myStatusData {
 
 func myLoginHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Redirect(w, r, "/inkay/my/", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/my/", http.StatusSeeOther)
 		return
 	}
 	pnid := strings.TrimSpace(r.FormValue("pnid"))
 	password := r.FormValue("password")
+	next := oauthSafeNext(r.URL.Query().Get("next"))
 
 	render := func(d myLoginData) {
 		d.PNID = pnid
+		d.Next = next
 		w.Header().Set("Content-Type", "text/html")
 		myLoginTmpl.Execute(w, d)
 	}
@@ -5306,32 +5343,39 @@ func myLoginHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	token := myNewSession(pid)
+	token := oauthIssueFirstPartyToken(pid)
 	http.SetCookie(w, &http.Cookie{
-		Name:     "my_session",
-		Value:    token,
-		Path:     "/inkay/my/",
+		Name:  "my_session",
+		Value: token,
+		// /rvt/ (not /rvt/my/): /oauth/authorize also needs to read this
+		// cookie via mySessionPID to recognize an already-logged-in
+		// dashboard user before showing its own login form.
+		Path:     "/rvt/",
 		HttpOnly: true,
 		MaxAge:   86400 * 7,
 	})
-	http.Redirect(w, r, "/inkay/my/", http.StatusSeeOther)
+	if next != "" {
+		http.Redirect(w, r, next, http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, "/rvt/my/", http.StatusSeeOther)
 }
 
 func myLogoutHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Redirect(w, r, "/inkay/my/", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/my/", http.StatusSeeOther)
 		return
 	}
 	if c, err := r.Cookie("my_session"); err == nil {
-		runtimeCacheClient.Del(context.Background(), "mysession:"+c.Value)
+		oauthRevokeToken(c.Value)
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name:   "my_session",
 		Value:  "",
-		Path:   "/inkay/my/",
+		Path:   "/rvt/",
 		MaxAge: -1,
 	})
-	http.Redirect(w, r, "/inkay/my/", http.StatusSeeOther)
+	http.Redirect(w, r, "/rvt/my/", http.StatusSeeOther)
 }
 
 // --- My Account (change password, MCP API key) ---
@@ -5368,16 +5412,16 @@ label.check input{width:auto}
 </head>
 <body data-i18n-page-title="acct.title">
 <div class="nav" data-lang-slot>
-  <a href="/inkay/my/" data-i18n="nav.back_my">← Back to My Status</a>
+  <a href="/rvt/user" data-i18n="user.back_landing">← Back to the dashboard</a>
   <span style="color:#d1d5db">|</span>
-  <form class="logout-form" method="post" action="/inkay/my/logout">
+  <form class="logout-form" method="post" action="/rvt/my/logout">
     <button class="logout-btn" type="submit" data-i18n="nav.signout">Sign out</button>
   </form>
 </div>
 <h1 data-i18n="acct.h1">My Account</h1>
 {{if .Error}}<div class="error" data-i18n="{{.Key}}">{{.Error}}</div>{{end}}
 {{if .Success}}<div class="success" data-i18n="{{.Key}}">{{.Success}}</div>{{end}}
-<form method="post" action="/inkay/my/account">
+<form method="post" action="/rvt/my/account">
   <label for="current_password" data-i18n="acct.current">Current Web Password</label>
   <input id="current_password" type="password" name="current_password" autocomplete="current-password" required>
   <label for="new_password" data-i18n="acct.new">New Web Password</label>
@@ -5388,16 +5432,16 @@ label.check input{width:auto}
 </form>
 <h2 id="api-key" data-i18n="acct.api_h2">AI Tools (MCP)</h2>
 <p class="hint" data-i18n="acct.api_desc">Connect AI assistants that support MCP to your Revivetendo account: status, friends, Badge Arcade creations, Revivetendo TV uploads and more. Send the key as a Bearer token in the Authorization header.</p>
-<p class="hint"><a href="/inkay/my/ai-tools" data-i18n="acct.api_setup">Setup instructions for Claude, Cursor, VS Code and more →</a></p>
+<p class="hint"><a href="/rvt/my/ai-tools" data-i18n="acct.api_setup">Setup instructions for Claude, Cursor, VS Code and more →</a></p>
 <label for="mcp_url" data-i18n="acct.api_endpoint">MCP Endpoint</label>
-<input id="mcp_url" type="text" readonly value="/inkay/my/mcp" onfocus="this.select()">
-<script>document.getElementById('mcp_url').value=location.origin+'/inkay/my/mcp'</script>
+<input id="mcp_url" type="text" readonly value="/rvt/my/mcp" onfocus="this.select()">
+<script>document.getElementById('mcp_url').value=location.origin+'/rvt/my/mcp'</script>
 <label for="api_key" data-i18n="acct.api_label">API Key</label>
 {{if .NewAPIKey}}<input id="api_key" type="text" readonly value="{{.NewAPIKey}}" onfocus="this.select()">
 <p class="hint" data-i18n="acct.api_copy">Copy this key now, it will not be shown again.</p>
 {{else if .APIKeyPrefix}}<input id="api_key" type="text" readonly value="{{.APIKeyPrefix}}…">
 {{else}}<input id="api_key" type="text" readonly value="" placeholder="No API key yet" data-i18n-placeholder="acct.api_none">
-{{end}}<form method="post" action="/inkay/my/account/api-key"{{if .APIKeyPrefix}} onsubmit="return confirm(I18N.t('acct.api_confirm','Reset your API key? Tools using the old key will stop working.'))"{{end}}>
+{{end}}<form method="post" action="/rvt/my/account/api-key"{{if .APIKeyPrefix}} onsubmit="return confirm(I18N.t('acct.api_confirm','Reset your API key? Tools using the old key will stop working.'))"{{end}}>
   {{if .APIKeyPrefix}}<button class="secondary" type="submit" data-i18n="acct.api_reset">Reset API Key</button>
   {{else}}<button class="submit" type="submit" data-i18n="acct.api_generate">Generate API Key</button>{{end}}
 </form>
@@ -5406,11 +5450,11 @@ label.check input{width:auto}
 {{if .PNID}}<label for="overlay_url" data-i18n="acct.ov_url">Overlay URL</label>
 <input id="overlay_url" type="text" readonly value="/wsc-public/overlay?pnid={{.PNID}}" onfocus="this.select()">
 <script>(function(e){e.value=location.origin+e.value})(document.getElementById('overlay_url'))</script>
-{{end}}<form method="post" action="/inkay/my/account/sharing">
+{{end}}<form method="post" action="/rvt/my/account/sharing">
   <label class="check"><input type="checkbox" name="overlay_online" value="1"{{if .OverlayOnline}} checked{{end}}> <span data-i18n="acct.ov_online">Show on the stream overlay when my Wii U goes online or offline</span></label>
   <p class="hint" data-i18n="acct.ov_online_hint">Anyone who knows your PNID can then see whether your Wii U is online.</p>
   <label class="check"><input type="checkbox" name="public_list" value="1"{{if .PublicList}} checked{{end}}> <span data-i18n="acct.ov_public">List me on the public Who's Online page</span></label>
-  <p class="hint"><span data-i18n="acct.ov_public_hint">Shows your Mii, PNID, whether you are online and which game you are playing to everyone.</span> <a href="/inkay/online/" data-i18n="acct.ov_public_link">Who's Online →</a></p>
+  <p class="hint"><span data-i18n="acct.ov_public_hint">Shows your Mii, PNID, whether you are online and which game you are playing to everyone.</span> <a href="/rvt/online/" data-i18n="acct.ov_public_link">Who's Online →</a></p>
   <button class="submit" type="submit" data-i18n="acct.ov_save">Save Sharing Settings</button>
 </form>
 </body>
@@ -5443,11 +5487,11 @@ func renderMyAccount(w http.ResponseWriter, pid int64, d myAccountData) {
 func myAPIKeyResetHandler(w http.ResponseWriter, r *http.Request) {
 	pid, ok := mySessionPID(r)
 	if !ok {
-		http.Redirect(w, r, "/inkay/my/login", http.StatusFound)
+		http.Redirect(w, r, "/rvt/my/login", http.StatusFound)
 		return
 	}
 	if r.Method != http.MethodPost {
-		http.Redirect(w, r, "/inkay/my/account", http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/my/account", http.StatusSeeOther)
 		return
 	}
 	key, err := resetMCPKey(pid)
@@ -5463,7 +5507,7 @@ func myAPIKeyResetHandler(w http.ResponseWriter, r *http.Request) {
 func myAccountHandler(w http.ResponseWriter, r *http.Request) {
 	pid, ok := mySessionPID(r)
 	if !ok {
-		http.Redirect(w, r, "/inkay/my/login", http.StatusFound)
+		http.Redirect(w, r, "/rvt/my/login", http.StatusFound)
 		return
 	}
 

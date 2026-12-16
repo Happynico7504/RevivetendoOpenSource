@@ -407,6 +407,8 @@ func main() {
 	}
 	db.Exec(`ALTER TABLE wii_devices ADD COLUMN IF NOT EXISTS pw_hash TEXT NOT NULL DEFAULT ''`)
 	db.Exec(`ALTER TABLE wii_devices ADD COLUMN IF NOT EXISTS web_password_hash TEXT NOT NULL DEFAULT ''`)
+	db.Exec(`ALTER TABLE wii_devices ADD COLUMN IF NOT EXISTS mii_synced_at TIMESTAMPTZ`)
+	db.Exec(`ALTER TABLE wii_devices ADD COLUMN IF NOT EXISTS mii_sync_failed_at TIMESTAMPTZ`)
 	// ds_devices caches raw Mii bytes per 3DS PID, keyed the way wii_devices
 	// keys Wii U accounts - see cacheDsMii's doc comment for why this exists
 	// separately (wii_devices/uploadMiiImages only ever gets populated by
@@ -424,6 +426,22 @@ func main() {
 		ref TEXT UNIQUE,
 		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 	)`)
+	// wii_weight_log is diagnostic/experimental (see samurai.go's
+	// handleWiiUShopWeight): the exact JS property the Wii U eShop browser's
+	// "wood" WebKit port (Wood-API) puts the Balance Board reading under is
+	// not confirmed from the WiiU_NWF_1.9.5_OSS source alone (only the DOM
+	// event *type* strings - "BALANCEBOARD_READ" etc. - and the generic
+	// target/timestamp/type properties every WiiUExtensions event gets are
+	// confirmed; JSObjectAddGenericEventData doesn't show the per-type
+	// numeric fields). raw stores the whole captured event object as JSON
+	// exactly as the page's own for-in dump sent it, so nothing is lost
+	// while the real field name is being found on real hardware.
+	db.Exec(`CREATE TABLE IF NOT EXISTS wii_weight_log (
+		id         BIGSERIAL PRIMARY KEY,
+		pid        BIGINT NOT NULL,
+		raw        JSONB NOT NULL,
+		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	)`)
 	db.Exec(`CREATE TABLE IF NOT EXISTS ip_pid_cache (
 		ip        TEXT        PRIMARY KEY,
 		pid       BIGINT      NOT NULL,
@@ -433,6 +451,16 @@ func main() {
 		pid BIGINT PRIMARY KEY,
 		balance INTEGER NOT NULL,
 		last_grant DATE NOT NULL
+	)`)
+	// PayPal-bought gift codes (see giftcodes.go), redeemed on a console as a
+	// prepaid card code or on the web at relay-admin's /my/redeem.
+	db.Exec(`CREATE TABLE IF NOT EXISTS coin_gift_codes (
+		code         TEXT        PRIMARY KEY,
+		coins        INTEGER     NOT NULL,
+		order_id     TEXT        NOT NULL UNIQUE,
+		created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+		redeemed_pid BIGINT,
+		redeemed_at  TIMESTAMPTZ
 	)`)
 	db.Exec(`CREATE TABLE IF NOT EXISTS ds_devices (
 		pid              BIGINT      PRIMARY KEY,
@@ -450,6 +478,8 @@ func main() {
 	)`)
 	db.Exec(`ALTER TABLE n3ds_devices ADD COLUMN IF NOT EXISTS web_password_hash TEXT NOT NULL DEFAULT ''`)
 	db.Exec(`ALTER TABLE n3ds_devices ADD COLUMN IF NOT EXISTS discord_id TEXT`)
+	db.Exec(`ALTER TABLE n3ds_devices ADD COLUMN IF NOT EXISTS mii_synced_at TIMESTAMPTZ`)
+	db.Exec(`ALTER TABLE n3ds_devices ADD COLUMN IF NOT EXISTS mii_sync_failed_at TIMESTAMPTZ`)
 	migrateCTRDevices()
 	db.Exec(`CREATE TABLE IF NOT EXISTS web_logins (id BIGSERIAL PRIMARY KEY, pid BIGINT NOT NULL, ip TEXT NOT NULL, logged_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), success BOOLEAN NOT NULL)`)
 	db.Exec(`ALTER TABLE redirects ADD COLUMN IF NOT EXISTS game_server_id TEXT`)
@@ -461,6 +491,60 @@ func main() {
 		note       TEXT NOT NULL DEFAULT '',
 		added_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
 	)`)
+	// community_apps: developer-submitted 3DS homebrew via the Revivetendo
+	// SDK (see community_apps_*.go). status: draft -> pending_review ->
+	// live (in the Apps/community eShop channel) or rejected; a live app
+	// can be sent back to disabled by staff if it stops meeting
+	// requirements, and returns to pending_review once the dev re-submits.
+	// approved_at is set the first time ANY of a developer's apps goes
+	// live - that pid's later submissions auto-approve (see
+	// developerIsVerified) instead of queuing for review.
+	db.Exec(`CREATE TABLE IF NOT EXISTS community_apps (
+		id             BIGSERIAL PRIMARY KEY,
+		pid            BIGINT NOT NULL,
+		name           TEXT NOT NULL DEFAULT '',
+		description    TEXT NOT NULL DEFAULT '',
+		price          INTEGER NOT NULL DEFAULT 0,
+		git_url        TEXT NOT NULL DEFAULT '',
+		unique_id      INTEGER NOT NULL,
+		title_id       TEXT NOT NULL UNIQUE,
+		ns_uid         BIGINT NOT NULL UNIQUE,
+		update_ns_uid  BIGINT NOT NULL UNIQUE,
+		status         TEXT NOT NULL DEFAULT 'draft',
+		review_note    TEXT NOT NULL DEFAULT '',
+		approved_at    TIMESTAMPTZ,
+		cia_key        TEXT NOT NULL DEFAULT '',
+		update_cia_key TEXT NOT NULL DEFAULT '',
+		dev_build_key  TEXT NOT NULL DEFAULT '',
+		icon_key       TEXT NOT NULL DEFAULT '',
+		banner_key     TEXT NOT NULL DEFAULT '',
+		last_commit    TEXT NOT NULL DEFAULT '',
+		created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+		updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	)`)
+	db.Exec(`CREATE INDEX IF NOT EXISTS community_apps_pid_idx ON community_apps (pid)`)
+	db.Exec(`CREATE INDEX IF NOT EXISTS community_apps_status_idx ON community_apps (status)`)
+	// release_micro: how many update CIAs this app has shipped (TMD
+	// version = 1024 + release_micro, matching our own apps' convention);
+	// 0 means the next release build produces the BASE title instead.
+	db.Exec(`ALTER TABLE community_apps ADD COLUMN IF NOT EXISTS release_micro INTEGER NOT NULL DEFAULT 0`)
+	// community_app_builds: one row per sync/build run, for staff
+	// moderation history. source_snapshot_key/output_key are S3 object
+	// keys (see communityAppsBucket); kind dev builds are raw downloads,
+	// release builds are what a submission/update sends for review.
+	db.Exec(`CREATE TABLE IF NOT EXISTS community_app_builds (
+		id                   BIGSERIAL PRIMARY KEY,
+		app_id               BIGINT NOT NULL REFERENCES community_apps(id),
+		kind                 TEXT NOT NULL,
+		status               TEXT NOT NULL DEFAULT 'queued',
+		log                  TEXT NOT NULL DEFAULT '',
+		git_commit           TEXT NOT NULL DEFAULT '',
+		source_snapshot_key  TEXT NOT NULL DEFAULT '',
+		output_key           TEXT NOT NULL DEFAULT '',
+		created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+		finished_at          TIMESTAMPTZ
+	)`)
+	db.Exec(`CREATE INDEX IF NOT EXISTS community_app_builds_app_idx ON community_app_builds (app_id, created_at DESC)`)
 	db.Exec(`ALTER TABLE nex_accounts ADD COLUMN IF NOT EXISTS friends_nex_password TEXT`)
 	db.Exec(`CREATE TABLE IF NOT EXISTS pretendo_friends (
 		owner_pid      BIGINT      NOT NULL,
@@ -544,6 +628,11 @@ func main() {
 		mux.HandleFunc("/internal/auth", handleInternalAuth)
 		mux.HandleFunc("/internal/badge-arcade/rebuild", handleBadgeArcadeRebuild)
 		mux.HandleFunc("/internal/coins/add", handleInternalCoinsAdd)
+		mux.HandleFunc("/internal/coins/giftcode/create", handleInternalGiftCodeCreate)
+		mux.HandleFunc("/internal/coins/giftcode/redeem", handleInternalGiftCodeRedeem)
+		mux.HandleFunc("/internal/debug/giftcode/create", handleDebugGiftCodeCreate)
+		mux.HandleFunc("/internal/debug/streetview-native-tile", handleDebugStreetViewNativeTile)
+		mux.HandleFunc("/internal/debug/streetview-native-meta", handleDebugStreetViewNativeMeta)
 		mux.HandleFunc("/internal/mii", handleInternalMii)
 		mux.HandleFunc("/internal/web/status", handleWebStatus)
 		mux.HandleFunc("/internal/web/set-password", handleWebSetPassword)
@@ -555,6 +644,7 @@ func main() {
 		mux.HandleFunc("/internal/presence/command/", handlePresenceCommand)
 		mux.HandleFunc("/internal/swapdoodle-note-detail/", handleInternalSwapdoodleNoteDetail)
 		mux.HandleFunc("/internal/swapdoodle-thumbnail/", handleInternalSwapdoodleThumbnail)
+		mux.HandleFunc("/internal/community-apps/", handleInternalCommunityApps)
 		log.Printf("account proxy internal listener on 127.0.0.1:9191")
 		if err := http.ListenAndServe("127.0.0.1:9191", mux); err != nil {
 			log.Fatalf("internal listener: %v", err)
@@ -1654,6 +1744,12 @@ func upsertMinecraftAccount(pretendoPID uint32, token string) {
 	}
 }
 
+// handleMinecraftNexToken serves the real PretendoNetwork/minecraft-wiiu server (now in
+// place of our old custom one). Like handleDisneyInfinityNexToken, its LoginEx validates the
+// account's password via account-grpc GetNEXPassword (nex_accounts) and the NEX token itself
+// via account-grpc ExchangeNEXTokenForUserData (nex_tokens, game_server_id must match the
+// server's ConfigurePNValidation("101D9D00")) - the old Mongo-only token issued below never
+// populated either Postgres table, so LoginEx always failed with "unknown or expired NEX token".
 func handleMinecraftNexToken(w http.ResponseWriter, r *http.Request, host string, port uint16, accessMode string) {
 	ip := realIP(r)
 	pid := fetchRealPID(r)
@@ -1664,15 +1760,38 @@ func handleMinecraftNexToken(w http.ResponseWriter, r *http.Request, host string
 		return
 	}
 
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		http.Error(w, "token error", 500)
-		return
+	var password string
+	if pid != 0 {
+		db.QueryRow(`SELECT COALESCE(NULLIF(friends_nex_password, ''), nex_password, '') FROM nex_accounts WHERE pid = $1`, pid).Scan(&password)
 	}
-	token := fmt.Sprintf("%x", b)
+	if password == "" {
+		b := make([]byte, 16)
+		if _, err := rand.Read(b); err != nil {
+			http.Error(w, "token error", 500)
+			return
+		}
+		password = fmt.Sprintf("%x", b)
+		if pid != 0 {
+			if _, err := db.Exec(`
+				INSERT INTO nex_accounts (pid, username, nex_password)
+				VALUES ($1, $2, $3)
+				ON CONFLICT (pid) DO UPDATE SET nex_password = EXCLUDED.nex_password
+			`, pid, fmt.Sprintf("%d", pid), password); err != nil {
+				log.Printf("upsert nex_account: %v", err)
+			}
+		}
+	}
+	token := password
 
 	if pid != 0 {
 		upsertMinecraftAccount(pid, token)
+		db.Exec(`DELETE FROM nex_tokens WHERE expires_at < NOW()`)
+		if _, err := db.Exec(`
+			INSERT INTO nex_tokens (token, pid, game_server_id, system_type, expires_at)
+			VALUES ($1, $2, '101D9D00', 1, NOW() + INTERVAL '1 day')
+		`, token, pid); err != nil {
+			log.Printf("insert nex_token: %v", err)
+		}
 		db.Exec(`INSERT INTO relay_requests (pid, game_server_id) VALUES ($1, $2)`, pid, "101D9D00")
 	}
 	log.Printf("mc_token for %s: PID=%d token=%s…", ip, pid, token[:8])
@@ -2813,16 +2932,28 @@ func pretendoFetchProfile(deviceID, serial, deviceCert, token string) (profilePe
 	return prof, nil
 }
 
-// initMiiImages runs once at startup to upload Mii images for all registered users.
+// initMiiImages uploads Mii images for registered users that aren't synced yet.
 // Paced at one user/minute — even a 2s delay between users still hit Pretendo's OAuth
 // rate limit (confirmed 2026-08-20: 186 devices, 126-135 hit 429 Too Many Requests
-// across two attempts). Runs fully in the background (go initMiiImages() in main()),
-// so a 186-device backfill taking ~3h doesn't block or slow anything else down.
+// across two attempts). Runs fully in the background (go initMiiImages() in main()).
+//
+// It used to re-scan every device with no progress tracking at all, so every bridge
+// restart (several a day) started the backfill over from row 1: with 500+ devices at
+// 1/minute a full pass takes ~9h, longer than the gap between restarts, so it never
+// finished a pass, and the ~1 in 4 accounts whose cached pw_hash is permanently stale
+// ("Invalid account ID or password" - the real Pretendo password changed since their
+// Wii U/3DS last connected) got retried on every single restart forever, forever
+// burning OAuth attempts against Pretendo for logins that can never succeed. Fixed by
+// recording mii_synced_at on success (skip for good) and mii_sync_failed_at on failure
+// (skip for 24h, then retry once in case the device reconnects and refreshes pw_hash).
 func initMiiImages() {
-	rows, err := db.Query(`SELECT username, device_id, serial, device_cert, pw_hash FROM wii_devices WHERE device_cert != '' AND pw_hash != ''
+	rows, err := db.Query(`SELECT username, device_id, serial, device_cert, pw_hash, 'wii' AS src FROM wii_devices
+		WHERE device_cert != '' AND pw_hash != '' AND mii_synced_at IS NULL
+		AND (mii_sync_failed_at IS NULL OR mii_sync_failed_at < NOW() - INTERVAL '24 hours')
 		UNION ALL
-		SELECT n.username, n.device_id, n.serial, n.device_cert, n.pw_hash FROM n3ds_devices n
-		WHERE n.device_cert != '' AND n.pw_hash != ''
+		SELECT n.username, n.device_id, n.serial, n.device_cert, n.pw_hash, 'n3ds' AS src FROM n3ds_devices n
+		WHERE n.device_cert != '' AND n.pw_hash != '' AND n.mii_synced_at IS NULL
+		AND (n.mii_sync_failed_at IS NULL OR n.mii_sync_failed_at < NOW() - INTERVAL '24 hours')
 		AND NOT EXISTS (SELECT 1 FROM wii_devices w WHERE w.username = n.username AND w.device_cert != '' AND w.pw_hash != '')`)
 	if err != nil {
 		log.Printf("initMiiImages: db query: %v", err)
@@ -2835,22 +2966,29 @@ func initMiiImages() {
 			time.Sleep(1 * time.Minute)
 		}
 		first = false
-		var username, deviceID, serial, deviceCert, pwHash string
-		if err := rows.Scan(&username, &deviceID, &serial, &deviceCert, &pwHash); err != nil {
+		var username, deviceID, serial, deviceCert, pwHash, src string
+		if err := rows.Scan(&username, &deviceID, &serial, &deviceCert, &pwHash, &src); err != nil {
 			continue
+		}
+		table := "wii_devices"
+		if src == "n3ds" {
+			table = "n3ds_devices"
 		}
 		token, err := pretendoOAuthToken(username, deviceID, serial, deviceCert, pwHash)
 		if err != nil {
 			log.Printf("initMiiImages: oauth %s: %v", username, err)
+			db.Exec(`UPDATE `+table+` SET mii_sync_failed_at = NOW() WHERE username = $1`, username)
 			continue
 		}
 		prof, err := pretendoFetchProfile(deviceID, serial, deviceCert, token)
 		if err != nil {
 			log.Printf("initMiiImages: profile %s: %v", username, err)
+			db.Exec(`UPDATE `+table+` SET mii_sync_failed_at = NOW() WHERE username = $1`, username)
 			continue
 		}
 		storeMiiName(prof.PID, prof.Mii.Name)
 		uploadMiiImages(prof.PID, prof.Mii.Data)
+		db.Exec(`UPDATE `+table+` SET mii_synced_at = NOW(), mii_sync_failed_at = NULL WHERE username = $1`, username)
 		log.Printf("initMiiImages: done for %s (PID=%d)", username, prof.PID)
 	}
 }
@@ -4500,7 +4638,7 @@ func handleWSCSpotPassData(w http.ResponseWriter, r *http.Request) bool {
 // decrypting a genuine 2023 Nintendo eShop-closure message recovered from
 // PretendoNetwork/BOSS's own seed data with our own boss_keys.bin (valid
 // HMAC). Content is admin-composed via relay-admin's wiiu_system_messages
-// table (see /inkay/admin/spotpass-wiiu/), not synthesized here.
+// table (see /rvt/admin/spotpass-wiiu/), not synthesized here.
 var wiiuSysMsgTasks = map[string]bool{
 	"sysmsg1": true,
 	"sysmsg2": true,
@@ -6649,6 +6787,26 @@ func startOLVProxy() {
 	if err != nil {
 		log.Fatalf("whx cdn cert: %v", err)
 	}
+	// maps.googleapis.com - the REAL recovered Wii Street U client (see
+	// wiistreetu-server/recovered/) requests this directly for the actual Google
+	// Maps JS API, with Nintendo's own long-dead "Maps API for Business" (GME)
+	// client ID (client=gme-nintendocoltd) - Google retired that whole program
+	// years ago, so the real endpoint now just fails outright ("could not
+	// connect to the server" on real hardware, confirmed 2026-12-15). Redirected
+	// here the same way as whx.cdn.nintendo.net - see handleMapsAPIStub.
+	mapsCert, err := tls.LoadX509KeyPair(baseCerts+"/maps-googleapis-com.crt", baseCerts+"/maps-googleapis-com.key")
+	if err != nil {
+		log.Fatalf("maps googleapis cert: %v", err)
+	}
+	// cbk2.google.com - the real, undocumented legacy "cbk" Street View
+	// panorama/tile API (Config.StreetView.BASE_URL in MargeFile10.js), a
+	// completely separate host+schema from maps.googleapis.com - see
+	// handleStreetViewStub for why Street View fetch failures here are fatal
+	// (reset the whole app to title), not just a missing feature.
+	cbkCert, err := tls.LoadX509KeyPair(baseCerts+"/cbk2-google-com.crt", baseCerts+"/cbk2-google-com.key")
+	if err != nil {
+		log.Fatalf("cbk2 google cert: %v", err)
+	}
 	// Larimar's Wii U portal (larimar.go), signed by the NN CA like olvCert.
 	larimarCert, err := tls.LoadX509KeyPair(baseCerts+"/larimar-nicochristmann-net.crt", baseCerts+"/larimar-nicochristmann-net.key")
 	if err != nil {
@@ -6695,6 +6853,10 @@ func startOLVProxy() {
 			return &npdlCert, nil
 		case "whx.cdn.nintendo.net":
 			return &whxCert, nil
+		case "maps.googleapis.com":
+			return &mapsCert, nil
+		case "cbk2.google.com":
+			return &cbkCert, nil
 		case "olv.nicochristmann.net", "portal.olv.nicochristmann.net":
 			// Explicit despite being what the default branch would otherwise
 			// serve anyway - these two were relying on falling through to
@@ -6908,7 +7070,7 @@ func startOLVProxy() {
 	// genuinely contain a double slash (/api/v//notifications.json) and don't
 	// follow redirects, so that "helpful" stdlib behavior broke NPNS outright.
 	dispatch := func(w http.ResponseWriter, r *http.Request) {
-		if serveNPNSNotifications(w, r) || serveTagayaVersionlist(w, r) {
+		if serveNPNSNotifications(w, r) || serveNPNSDeviceRegister(w, r) || serveTagayaVersionlist(w, r) {
 			return
 		}
 		switch r.Host {
@@ -6920,6 +7082,10 @@ func startOLVProxy() {
 			handleNpdlCDN(w, r)
 		case "whx.cdn.nintendo.net":
 			handleWiiStreetU(w, r)
+		case "maps.googleapis.com":
+			handleMapsAPIStub(w, r)
+		case "cbk2.google.com":
+			handleStreetViewStub(w, r)
 		case "conntest.nicochristmann.net", "conntest.nicoch.net":
 			handleConnTest(w, r)
 		case "nasc.nicochristmann.net":
@@ -7350,6 +7516,16 @@ func handleNinjaShop(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		r.Body = io.NopCloser(bytes.NewReader(b))
 		captureShopRequest("ninja", r, b)
+		// TEMPORARY - logging the raw body to find the real "Enter Code"
+		// redemption request shape. Remove once that endpoint is confirmed
+		// and implemented.
+		if len(b) > 0 {
+			preview := b
+			if len(preview) > 2000 {
+				preview = preview[:2000]
+			}
+			log.Printf("ninja shop: body for %s: %q", path, preview)
+		}
 		postForm, _ = url.ParseQuery(string(b))
 	}
 	if handleNinjaApps(w, r, path, postForm, ip) {
@@ -7371,14 +7547,12 @@ func handleNinjaShop(w http.ResponseWriter, r *http.Request) {
 		if country == "" {
 			country = "US"
 		}
-		// mint (FUN_001f3bd0) fails with 009-4995 "can not be used in your region"
-		// when its shop state is marked for adding funds (+0x177) and none of
-		// prepaid_card_available / credit_card_available / nfc_available is true.
-		// US consoles hit that (HeyTay82, 2026-10-08) on the tax-location path; a
-		// prepaid card is the one payment method without card data to validate
-		// (credit cards crashed mint, see session/!open below).
-		prepaid := strings.EqualFold(country, "US") || strings.EqualFold(country, "CA")
-		w.Write([]byte(strings.ReplaceAll(fmt.Sprintf(`{"country_detail":{"region_code":"%s","max_cash":{"amount":"999,00 {COIN}","currency":"ECOIN","raw_value":"999"},"loyalty_system_available":false,"legal_payment_message_required":false,"legal_business_message_required":false,"tax_excluded_country":false,"tax_free_country":false,"prepaid_card_available":%t,"credit_card_available":false,"credit_card_store_available":false,"jcb_security_code_available":false,"nfc_available":false,"coupon_available":false,"my_coupon_available":true,"price_format":{"positive_prefix":"","positive_suffix":" {COIN}","negative_prefix":"- ","negative_suffix":" {COIN}","formats":{"format":[{"value":"# ### ### ###,##","digit":"#"}],"pattern_id":"5"}},"default_timezone":"-05:00","eshop_available":true,"name":"Unknown","iso_code":"%s","default_language_code":"en","language_selectable":false}}`, country, prepaid, country), "{COIN}", ninjaCoinName)))
+		// prepaid_card_available unlocks the "enter a card/code" option under
+		// Add Funds, which is also how a Revivetendo gift code (PayPal
+		// purchase, see redeemable_card/!check) gets redeemed - on for every
+		// region unconditionally so that path always works.
+		prepaid := true
+		w.Write([]byte(strings.ReplaceAll(fmt.Sprintf(`{"country_detail":{"region_code":"%s","max_cash":{"amount":"999,00 {COIN}","currency":"ECOIN","raw_value":"999"},"loyalty_system_available":false,"legal_payment_message_required":false,"legal_business_message_required":false,"tax_excluded_country":false,"tax_free_country":false,"prepaid_card_available":%t,"credit_card_available":false,"credit_card_store_available":false,"jcb_security_code_available":false,"nfc_available":false,"coupon_available":true,"my_coupon_available":true,"price_format":{"positive_prefix":"","positive_suffix":" {COIN}","negative_prefix":"- ","negative_suffix":" {COIN}","formats":{"format":[{"value":"# ### ### ###,##","digit":"#"}],"pattern_id":"5"}},"default_timezone":"-05:00","eshop_available":true,"name":"Unknown","iso_code":"%s","default_language_code":"en","language_selectable":false}}`, country, prepaid, country), "{COIN}", ninjaCoinName)))
 
 	case path == "/ninja/ws/my/balance/current" || path == "/ninja/ws/my/balance/current_raw":
 		// Generous free balance - the whole point is "buy plays" succeeding
@@ -7442,6 +7616,20 @@ func handleNinjaShop(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(`{"wishlist":{"total":0}}`))
 	case path == "/ninja/ws/my/owned_coupons":
 		w.Write([]byte(`{"coupons":{}}`))
+
+	case path == "/ninja/ws/redeemable_card/!check":
+		handleRedeemableCard(w, r, postForm, ip)
+	// Add Funds doesn't stop at redeemable_card/!check: the client follows up
+	// with these two (found as strings in tiger's code.bin, confirmed live by
+	// the 026-2500 error once !check started answering) to show a
+	// confirmation screen and then commit it. The code's already claimed and
+	// the wallet already credited at !check time (see handleRedeemableCard),
+	// so these two are just finishing the dance with plausible-shaped
+	// responses - echoing back the balance either way.
+	case strings.HasPrefix(path, "/ninja/ws/my/balance/prereplenish_info"):
+		handlePrereplenishInfo(w, r, ip)
+	case path == "/ninja/ws/my/balance/current/!wallet_add":
+		handleWalletAdd(w, r, ip)
 	case path == "/ninja/ws/my/shared_title_ids":
 		w.Write([]byte(`{"owned_titles":{"owned_title":[]}}`))
 
@@ -7552,7 +7740,7 @@ func handleNinjaShop(w http.ResponseWriter, r *http.Request) {
 		if strings.ToUpper(country) == "US" || strings.ToUpper(country) == "CA" {
 			regularPriceID = m[1]
 		}
-		fmt.Fprintf(w, `{"prepurchase_info":{"tax_excluded":false,"total_amount":{"amount":"1,00 RevivetendoCoin","currency":"ECOIN","raw_value":"1"},"purchasing_content":[{"eshop_sales_status":"onsale","content_size":0,"payment_amount":{"total_amount":{"amount":"1,00 RevivetendoCoin","currency":"ECOIN","raw_value":"1"},"price":{"regular_price":{"id":"%s"}}}}]}}`, regularPriceID)
+		fmt.Fprintf(w, `{"prepurchase_info":{"tax_excluded":false,"total_amount":{"amount":"1,00 %s","currency":"ECOIN","raw_value":"1"},"purchasing_content":[{"eshop_sales_status":"onsale","content_size":0,"payment_amount":{"total_amount":{"amount":"1,00 %s","currency":"ECOIN","raw_value":"1"},"price":{"regular_price":{"id":"%s"}}}}]}}`, ninjaCoinName, ninjaCoinName, regularPriceID)
 
 	// 2026-09-23: the "Download" button on the buy-plays confirmation screen POSTs
 	// the purchase here (form body: service_title_id, item_id[], limit_type[],
@@ -7705,6 +7893,20 @@ func handleECS(w http.ResponseWriter, r *http.Request) {
 	deviceID := soapFieldValue(method.Fields, "DeviceId")
 	messageID := soapFieldValue(method.Fields, "MessageId")
 	now := time.Now().Unix()
+	// Balance used to be a hardcoded 9999 so the title-purchase flow never
+	// came up short - but a real console testing Add Funds got the generic
+	// 009-2001 on every attempt regardless of what prereplenish_info said,
+	// and 9999 was the one thing that never changed across those attempts.
+	// Likely cause: Add Funds checks the top-up wouldn't push the balance
+	// over some real maximum, a check the buy flow never trips (it only
+	// needs "enough"); 9999 is already past any plausible real cap. Report
+	// the real wallet balance instead - titles here cost on the order of a
+	// few coins (see eshop_apps.go's ninjaCoinDaily/prices), so this still
+	// comfortably covers any purchase.
+	ecsBalance := "9999"
+	if pid := fetchRealPID(r); pid != 0 {
+		ecsBalance = strconv.Itoa(walletBalance(pid))
+	}
 
 	// AccountId/Country/Region/Language are the CONSOLE's own already-
 	// established legacy-eCommerce identity (a real Nintendo account number
@@ -7770,8 +7972,8 @@ func handleECS(w http.ResponseWriter, r *http.Request) {
 		// version on record" rather than "accepted"); trying 1 as the simplest
 		// test of "just needs to be nonzero" before dumping the EC module to
 		// find out what description code 23 actually means.
-		fmt.Fprintf(w, `<?xml version="1.0" encoding="utf-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><soapenv:Body><GetAccountStatusResponse xmlns="urn:ecs.wsapi.broadon.com"><Version>2.0</Version><DeviceId>%s</DeviceId><MessageId>%s</MessageId><TimeStamp>%d</TimeStamp><ErrorCode>0</ErrorCode><ServiceStandbyMode>false</ServiceStandbyMode><AccountId>%s</AccountId><AccountStatus>R</AccountStatus><Balance><Amount>9999</Amount><Currency>EUR</Currency></Balance><EulaVersion>1</EulaVersion><Country>%s</Country><Region>%s</Region><AccountAttributes><Name>LOYALTY_LOGIN_NAME</Name><Value></Value></AccountAttributes><TIV>1149809128885587.0</TIV><TIV>1169575131682554.0</TIV><TIV>1314918129672913.0</TIV><TIV>1326222027437328.0</TIV><TIV>1338129668636531.0</TIV><TIV>1186379246602384.0</TIV><TIV>1358509901483789.0</TIV><TIV>1250518513292961.0</TIV><TIV>1233556221450613.0</TIV><TIV>1255164559487202.0</TIV><TIV>1308861876776051.0</TIV><TIV>1286072485522462.0</TIV><TIV>1387092800086442.0</TIV><TIV>1282035307179909.0</TIV><TIV>1203991784779312.0</TIV><TIV>1308681197893237.0</TIV><TIV>1184380370551609.0</TIV><TIV>1196788529703881.0</TIV><TIV>1180251793068540.0</TIV><TIV>1358557812147086.0</TIV><TIV>1266002331520620.0</TIV><TIV>1145695266680248.0</TIV><TIV>1179557585538440.0</TIV><TIV>1339926727609970.0</TIV><TIV>1147624340491422.0</TIV><TIV>1132244943650770.0</TIV><TIV>1193095819017622.0</TIV><TIV>1360780990104007.0</TIV><TIV>1301381848583681.0</TIV><TIV>1398319857900498.0</TIV><TIV>1241500844974252.1</TIV><TIV>1319126278449643.0</TIV><TIV>1401321891205073.0</TIV><TIV>1320413304361997.1</TIV><TIV>1228105690723466.0</TIV><TIV>1173296748471852.0</TIV><TIV>1289107132933952.1</TIV><TIV>1138320722983789.1</TIV><TIV>1160467418015390.2</TIV><TIV>1318649123677401.1</TIV>%s<ServiceURLs><Name>ContentPrefixURL</Name><URI>https://nus.c.shop.nicoch.net/ccs/download</URI></ServiceURLs><ServiceURLs><Name>UncachedContentPrefixURL</Name><URI>https://nus.c.shop.nicoch.net/ccs/download</URI></ServiceURLs><ServiceURLs><Name>SystemContentPrefixURL</Name><URI>https://nus.c.shop.nicoch.net/ccs/download</URI></ServiceURLs><ServiceURLs><Name>SystemUncachedContentPrefixURL</Name><URI>https://nus.c.shop.nicoch.net/ccs/download</URI></ServiceURLs><ServiceURLs><Name>EcsURL</Name><URI>https://ecs.c.shop.nicoch.net/ecs/services/ECommerceSOAP</URI></ServiceURLs><ServiceURLs><Name>IasURL</Name><URI>https://ias.c.shop.nicoch.net/ias/services/IdentityAuthenticationSOAP</URI></ServiceURLs><ServiceURLs><Name>CasURL</Name><URI>https://cas.c.shop.nicoch.net/cas/services/CatalogingSOAP</URI></ServiceURLs><ServiceURLs><Name>NusURL</Name><URI>https://nus.c.shop.nicoch.net/nus/services/NetUpdateSOAP</URI></ServiceURLs><IVSSyncFlag>true</IVSSyncFlag><CountryAttribits>15</CountryAttribits></GetAccountStatusResponse></soapenv:Body></soapenv:Envelope>`,
-			deviceID, messageID, now, accountID, country, region, appTicketTIVs(accountID, deviceID))
+		fmt.Fprintf(w, `<?xml version="1.0" encoding="utf-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><soapenv:Body><GetAccountStatusResponse xmlns="urn:ecs.wsapi.broadon.com"><Version>2.0</Version><DeviceId>%s</DeviceId><MessageId>%s</MessageId><TimeStamp>%d</TimeStamp><ErrorCode>0</ErrorCode><ServiceStandbyMode>false</ServiceStandbyMode><AccountId>%s</AccountId><AccountStatus>R</AccountStatus><Balance><Amount>%s</Amount><Currency>EUR</Currency></Balance><EulaVersion>1</EulaVersion><Country>%s</Country><Region>%s</Region><AccountAttributes><Name>LOYALTY_LOGIN_NAME</Name><Value></Value></AccountAttributes><TIV>1149809128885587.0</TIV><TIV>1169575131682554.0</TIV><TIV>1314918129672913.0</TIV><TIV>1326222027437328.0</TIV><TIV>1338129668636531.0</TIV><TIV>1186379246602384.0</TIV><TIV>1358509901483789.0</TIV><TIV>1250518513292961.0</TIV><TIV>1233556221450613.0</TIV><TIV>1255164559487202.0</TIV><TIV>1308861876776051.0</TIV><TIV>1286072485522462.0</TIV><TIV>1387092800086442.0</TIV><TIV>1282035307179909.0</TIV><TIV>1203991784779312.0</TIV><TIV>1308681197893237.0</TIV><TIV>1184380370551609.0</TIV><TIV>1196788529703881.0</TIV><TIV>1180251793068540.0</TIV><TIV>1358557812147086.0</TIV><TIV>1266002331520620.0</TIV><TIV>1145695266680248.0</TIV><TIV>1179557585538440.0</TIV><TIV>1339926727609970.0</TIV><TIV>1147624340491422.0</TIV><TIV>1132244943650770.0</TIV><TIV>1193095819017622.0</TIV><TIV>1360780990104007.0</TIV><TIV>1301381848583681.0</TIV><TIV>1398319857900498.0</TIV><TIV>1241500844974252.1</TIV><TIV>1319126278449643.0</TIV><TIV>1401321891205073.0</TIV><TIV>1320413304361997.1</TIV><TIV>1228105690723466.0</TIV><TIV>1173296748471852.0</TIV><TIV>1289107132933952.1</TIV><TIV>1138320722983789.1</TIV><TIV>1160467418015390.2</TIV><TIV>1318649123677401.1</TIV>%s<ServiceURLs><Name>ContentPrefixURL</Name><URI>https://nus.c.shop.nicoch.net/ccs/download</URI></ServiceURLs><ServiceURLs><Name>UncachedContentPrefixURL</Name><URI>https://nus.c.shop.nicoch.net/ccs/download</URI></ServiceURLs><ServiceURLs><Name>SystemContentPrefixURL</Name><URI>https://nus.c.shop.nicoch.net/ccs/download</URI></ServiceURLs><ServiceURLs><Name>SystemUncachedContentPrefixURL</Name><URI>https://nus.c.shop.nicoch.net/ccs/download</URI></ServiceURLs><ServiceURLs><Name>EcsURL</Name><URI>https://ecs.c.shop.nicoch.net/ecs/services/ECommerceSOAP</URI></ServiceURLs><ServiceURLs><Name>IasURL</Name><URI>https://ias.c.shop.nicoch.net/ias/services/IdentityAuthenticationSOAP</URI></ServiceURLs><ServiceURLs><Name>CasURL</Name><URI>https://cas.c.shop.nicoch.net/cas/services/CatalogingSOAP</URI></ServiceURLs><ServiceURLs><Name>NusURL</Name><URI>https://nus.c.shop.nicoch.net/nus/services/NetUpdateSOAP</URI></ServiceURLs><IVSSyncFlag>true</IVSSyncFlag><CountryAttribits>15</CountryAttribits></GetAccountStatusResponse></soapenv:Body></soapenv:Envelope>`,
+			deviceID, messageID, now, accountID, ecsBalance, country, region, appTicketTIVs(accountID, deviceID))
 
 	// The account's owned tickets: the homebrew titles it bought from our eShop
 	// (eshop_apps.go). A sleep-mode download only continues for a title whose

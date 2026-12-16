@@ -91,7 +91,7 @@ func adminCoins(w http.ResponseWriter, r *http.Request) {
 
 func adminCoinsAdjust(w http.ResponseWriter, r *http.Request) {
 	back := func(msg string) {
-		http.Redirect(w, r, "/inkay/admin/coins/?msg="+url.QueryEscape(msg), http.StatusSeeOther)
+		http.Redirect(w, r, "/rvt/admin/coins/?msg="+url.QueryEscape(msg), http.StatusSeeOther)
 	}
 	if r.Method != http.MethodPost {
 		back("")
@@ -228,14 +228,14 @@ td form select{width:auto}
 </style>
 </head>
 <body>
-<p><a href="/inkay/admin/">← Back to admin</a></p>
+<p><a href="/rvt/admin/">← Back to admin</a></p>
 <h1>RevivetendoCoin wallets</h1>
 {{if .Msg}}<div class="msg">{{.Msg}}</div>{{end}}
 <div class="note"><strong>{{.Total}}</strong> wallets holding <strong>{{.Coins}}</strong> coins in total. One "5 Runden" pack costs 1 coin; every account gets 1 free coin per UTC day while under 500. The daily grant is applied when a player opens the shop, so stored balances may not include today's grant yet. Coins added here can go above 500.</div>
 
 <fieldset>
 <legend>Add or set funds</legend>
-<form method="post" action="/inkay/admin/coins/adjust">
+<form method="post" action="/rvt/admin/coins/adjust">
   <input type="hidden" name="nonce" value="{{.Nonce}}">
   <div class="row">
     <div class="field"><label>PNID or PID</label><input type="text" name="who" required></div>
@@ -248,7 +248,7 @@ td form select{width:auto}
 </form>
 </fieldset>
 
-<form method="get" action="/inkay/admin/coins/" class="row" style="margin-bottom:1rem">
+<form method="get" action="/rvt/admin/coins/" class="row" style="margin-bottom:1rem">
   <div class="field" style="max-width:300px"><label>Search wallets (PNID or PID)</label><input type="text" name="q" value="{{.Q}}"></div>
   <button type="submit">Search</button>
 </form>
@@ -261,7 +261,7 @@ td form select{width:auto}
   <td><strong>{{.Balance}}</strong></td>
   <td style="font-size:.8rem;color:#666">{{localTime .LastGrant "date"}}</td>
   <td>
-    <form method="post" action="/inkay/admin/coins/adjust">
+    <form method="post" action="/rvt/admin/coins/adjust">
       <input type="hidden" name="nonce" value="{{$.Nonce}}">
       <input type="hidden" name="who" value="{{.PID}}">
       <select name="mode"><option value="add">Add</option><option value="set">Set</option></select>

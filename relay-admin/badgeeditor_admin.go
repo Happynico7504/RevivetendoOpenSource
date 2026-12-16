@@ -141,7 +141,7 @@ func adminBadgeArcade(w http.ResponseWriter, r *http.Request) {
 }
 
 func adminBadgeArcadeReview(w http.ResponseWriter, r *http.Request) {
-	back := "/inkay/admin/badge-arcade/"
+	back := "/rvt/admin/badge-arcade/"
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, back, http.StatusSeeOther)
 		return
@@ -297,23 +297,23 @@ button{font:inherit;cursor:pointer;border:none;border-radius:4px;padding:.35rem 
 </style>
 </head>
 <body>
-<p><a href="/inkay/admin/">← Back to admin</a></p>
+<p><a href="/rvt/admin/">← Back to admin</a></p>
 <h1>Badge Arcade creations</h1>
-<p class="meta">Players make these in the <a href="/inkay/my/badge-arcade/" target="_blank">badge editor</a>. Approved creations can be put into the arcade under <a href="/inkay/admin/badge-arcade/deployments/">Deployments</a>.</p>
+<p class="meta">Players make these in the <a href="/rvt/my/badge-arcade/" target="_blank">badge editor</a>. Approved creations can be put into the arcade under <a href="/rvt/admin/badge-arcade/deployments/">Deployments</a>.</p>
 {{if .Msg}}<div class="msg">{{.Msg}}</div>{{end}}
 <div class="tabs">{{$st := .Status}}{{$c := .Counts}}{{range .Statuses}}<a href="?status={{.}}" class="{{if eq . $st}}on{{end}}">{{.}} ({{count $c .}})</a>{{end}}</div>
 {{range .Items}}
 <div class="item">
   <div class="imgs">
     {{if eq .Kind "crane"}}
-    <figure><img class="wide" src="/inkay/admin/badge-arcade/img/{{.ID}}/art.png" alt=""><figcaption>layout (server render; spots drawn with the creator's badge)</figcaption></figure>
+    <figure><img class="wide" src="/rvt/admin/badge-arcade/img/{{.ID}}/art.png" alt=""><figcaption>layout (server render; spots drawn with the creator's badge)</figcaption></figure>
     {{else if eq .Kind "stage"}}
-    <figure><img class="wide" src="/inkay/admin/badge-arcade/img/{{.ID}}/art.png" alt=""><figcaption>artwork (400×240)</figcaption></figure>
-    <figure><img class="wide" src="/inkay/admin/badge-arcade/img/{{.ID}}/machine.png" alt=""><figcaption>on the 3DS (after compression)</figcaption></figure>
+    <figure><img class="wide" src="/rvt/admin/badge-arcade/img/{{.ID}}/art.png" alt=""><figcaption>artwork (400×240)</figcaption></figure>
+    <figure><img class="wide" src="/rvt/admin/badge-arcade/img/{{.ID}}/machine.png" alt=""><figcaption>on the 3DS (after compression)</figcaption></figure>
     {{else}}
-    <figure><img class="big" src="/inkay/admin/badge-arcade/img/{{.ID}}/art.png" alt=""><figcaption>artwork</figcaption></figure>
-    <figure><img class="home" src="/inkay/admin/badge-arcade/img/{{.ID}}/home.png" alt=""><figcaption>HOME Menu (64×64)</figcaption></figure>
-    <figure><img class="big" src="/inkay/admin/badge-arcade/img/{{.ID}}/machine.png" alt=""><figcaption>in the machine</figcaption></figure>
+    <figure><img class="big" src="/rvt/admin/badge-arcade/img/{{.ID}}/art.png" alt=""><figcaption>artwork</figcaption></figure>
+    <figure><img class="home" src="/rvt/admin/badge-arcade/img/{{.ID}}/home.png" alt=""><figcaption>HOME Menu (64×64)</figcaption></figure>
+    <figure><img class="big" src="/rvt/admin/badge-arcade/img/{{.ID}}/machine.png" alt=""><figcaption>in the machine</figcaption></figure>
     {{end}}
   </div>
   <div>
@@ -323,13 +323,13 @@ button{font:inherit;cursor:pointer;border:none;border-radius:4px;padding:.35rem 
     <table>{{range .Names}}<tr><td class="l">{{.Lang}}</td><td>{{.Name}}</td></tr>{{end}}</table>
     {{if .ReviewNote}}<div class="note">Note: {{.ReviewNote}}</div>{{end}}
     {{if or (eq .Status "submitted") (eq .Status "rejected")}}
-    <form method="post" action="/inkay/admin/badge-arcade/review"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="from" value="{{.Status}}"><input type="hidden" name="action" value="approve"><button class="ok">Approve</button></form>
+    <form method="post" action="/rvt/admin/badge-arcade/review"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="from" value="{{.Status}}"><input type="hidden" name="action" value="approve"><button class="ok">Approve</button></form>
     {{end}}
     {{if or (eq .Status "submitted") (eq .Status "approved")}}
-    <form method="post" action="/inkay/admin/badge-arcade/review"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="from" value="{{.Status}}"><input type="hidden" name="action" value="reject"><textarea name="note" placeholder="Reason, shown to the creator" required></textarea><button class="no">Reject</button></form>
+    <form method="post" action="/rvt/admin/badge-arcade/review"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="from" value="{{.Status}}"><input type="hidden" name="action" value="reject"><textarea name="note" placeholder="Reason, shown to the creator" required></textarea><button class="no">Reject</button></form>
     {{end}}
     {{if or (eq .Status "approved") (eq .Status "rejected")}}
-    <form method="post" action="/inkay/admin/badge-arcade/review"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="from" value="{{.Status}}"><input type="hidden" name="action" value="reopen"><button class="re">Back to review</button></form>
+    <form method="post" action="/rvt/admin/badge-arcade/review"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="from" value="{{.Status}}"><input type="hidden" name="action" value="reopen"><button class="re">Back to review</button></form>
     {{end}}
   </div>
 </div>

@@ -128,19 +128,19 @@ ul{padding-left:1.2rem;line-height:1.6}
 </head>
 <body data-i18n-page-title="ai.title">
 <div class="nav" data-lang-slot>
-  <a href="/inkay/my/" data-i18n="nav.back_my">← Back to My Status</a>
+  <a href="/rvt/user" data-i18n="user.back_landing">← Back to the dashboard</a>
   <span style="color:#d1d5db">|</span>
-  <a href="/inkay/my/account#api-key" data-i18n="ai.manage_key">Manage API key</a>
+  <a href="/rvt/my/account#api-key" data-i18n="ai.manage_key">Manage API key</a>
 </div>
 <h1 data-i18n="ai.h1">Connect AI Tools</h1>
 <p class="sub" data-i18n="ai.intro">Revivetendo speaks MCP (Model Context Protocol), so AI assistants can use your account: check your status and friends, see who is playing Wii Sports Club, create Badge Arcade badges, stages and machines, and upload Revivetendo TV videos.</p>
 
 <div class="box">
   <label for="endpoint" data-i18n="acct.api_endpoint">MCP Endpoint</label>
-  <input id="endpoint" type="text" readonly value="https://YOUR-DASHBOARD/inkay/my/mcp" onfocus="this.select()">
+  <input id="endpoint" type="text" readonly value="https://YOUR-DASHBOARD/rvt/my/mcp" onfocus="this.select()">
   <label for="key" style="margin-top:1rem" data-i18n="acct.api_label">API Key</label>
   <input id="key" type="password" autocomplete="off" spellcheck="false" placeholder="rvt_…">
-  <p class="hint"><span data-i18n="ai.key_hint">Paste your key to fill it into the instructions below. It stays in this browser tab and is never sent anywhere.</span> <a href="/inkay/my/account#api-key" data-i18n="ai.need_key">No key yet? Create one on My Account.</a></p>
+  <p class="hint"><span data-i18n="ai.key_hint">Paste your key to fill it into the instructions below. It stays in this browser tab and is never sent anywhere.</span> <a href="/rvt/my/account#api-key" data-i18n="ai.need_key">No key yet? Create one on My Account.</a></p>
 </div>
 
 <div class="tabs" role="tablist" id="tabs">
@@ -167,7 +167,7 @@ ul{padding-left:1.2rem;line-height:1.6}
 <script>
 (function () {
   document.documentElement.classList.add('js');
-  var url = location.origin + '/inkay/my/mcp';
+  var url = location.origin + '/rvt/my/mcp';
   var endpoint = document.getElementById('endpoint');
   var keyInput = document.getElementById('key');
   endpoint.value = url;
