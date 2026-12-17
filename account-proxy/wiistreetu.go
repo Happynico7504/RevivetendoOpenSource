@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -603,8 +604,121 @@ window.google.maps=window.google.maps||{};
 		computeDistanceBetween:logged('geometry.spherical.computeDistanceBetween', function(){return 0;}),
 		computeHeading:logged('geometry.spherical.computeHeading', function(){return 0;})
 	}};
+	// Nintendo's own client code neutered this layer's display path at some
+	// point before the recovered dump (MapModel.setWeatherLayerVisibility
+	// in MargeFile04.js unconditionally calls setMap(null) regardless of its
+	// own "visible" argument, matching their April 2015 announcement that
+	// they killed the weather feature when its upstream data feed died) -
+	// the setting menu (Celsius/Fahrenheit/Off) and the zoom-clamp constant
+	// (Config.Map.WEATHER_ZOOM_LEVEL) both survive untouched, only the
+	// actual marker rendering was gone. Nothing of the original rendering
+	// survived to recover, so this is a from-scratch reconstruction: city
+	// labels with a temperature and a simple condition icon, fetched from
+	// this bridge's own /maps/api/weather (handleWeatherStub, which bridges
+	// to Open-Meteo - Google's own real weather-layer product was
+	// discontinued on Google's end years before Nintendo's removal, so
+	// there's no real upstream to bridge to even with a valid Maps key).
+	function weatherIcon(condition){
+		switch(condition){
+			case 'clear': return String.fromCharCode(0x2600);
+			case 'cloudy': return String.fromCharCode(0x2601);
+			case 'fog': return String.fromCharCode(0x2592);
+			case 'rain': return String.fromCharCode(0x2614);
+			case 'snow': return String.fromCharCode(0x2744);
+			case 'storm': return String.fromCharCode(0x26a1);
+			default: return '';
+		}
+	}
 	maps.weather={
-		WeatherLayer:cls('weather.WeatherLayer'),
+		WeatherLayer:cls('weather.WeatherLayer', {
+			setMap:function(map){
+				if(this._map===map){ return; }
+				this._teardown();
+				this._map=map;
+				if(!map){ return; }
+				var self=this;
+				this._idleListener=map.addListener('idle', function(){ self._refresh(); });
+				this._zoomListener=map.addListener('zoom_changed', function(){ self._refresh(); });
+				this._refresh();
+			},
+			getMap:function(){ return this._map||null; },
+			setOptions:function(options){
+				this._options=options||{};
+				if(this._options.temperatureUnits!=null){ this._unit=this._options.temperatureUnits; }
+				this._refresh();
+			},
+			_teardown:function(){
+				if(this._idleListener){ this._idleListener.remove(); this._idleListener=null; }
+				if(this._zoomListener){ this._zoomListener.remove(); this._zoomListener=null; }
+				if(this._container&&this._container.parentNode){ this._container.parentNode.removeChild(this._container); }
+				this._container=null;
+			},
+			_ensureContainer:function(){
+				if(this._container){ return this._container; }
+				var div=this._map.getDiv();
+				var c=document.createElement('div');
+				c.style.position='absolute'; c.style.top='0'; c.style.left='0';
+				c.style.width='100%'; c.style.height='100%';
+				c.style.pointerEvents='none'; c.style.zIndex='1';
+				c.style.overflow='hidden';
+				if(!div.style.position){ div.style.position='relative'; }
+				div.appendChild(c);
+				this._container=c;
+				return c;
+			},
+			_refresh:function(){
+				var map=this._map;
+				if(!map){ return; }
+				var zoom=map.getZoom();
+				var threshold=(window.gm&&gm.util&&gm.util.Config&&gm.util.Config.Map&&gm.util.Config.Map.WEATHER_ZOOM_LEVEL)||12;
+				if(zoom==null||zoom>threshold){ this._clear(); return; }
+				var center=map.getCenter();
+				if(!center){ return; }
+				var self=this;
+				var unit=(this._unit==='FAHRENHEIT')?'FAHRENHEIT':'CELSIUS';
+				fetchJSON('https://maps.googleapis.com/maps/api/weather?center='+encodeURIComponent(toLatLngUrlValue(center))+'&unit='+unit, function(data,err){
+					if(err||!data||!data.cities){ self._clear(); return; }
+					self._render(data.cities, unit);
+				});
+			},
+			_clear:function(){
+				if(this._container){ this._container.innerHTML=''; }
+			},
+			_render:function(cities, unit){
+				var map=this._map;
+				if(!map){ return; }
+				var container=this._ensureContainer();
+				container.innerHTML='';
+				var div=map.getDiv();
+				var w=div.offsetWidth||480, h=div.offsetHeight||270;
+				var zoom=map.getZoom()||2;
+				var center=map.getCenter();
+				var scale=Math.pow(2,zoom);
+				var centerWx=lngToWorldX(center.lng())*scale;
+				var centerWy=latToWorldY(center.lat())*scale;
+				var unitSuffix=(unit==='FAHRENHEIT')?String.fromCharCode(0xb0)+'F':String.fromCharCode(0xb0)+'C';
+				for(var i=0;i<cities.length;i++){
+					var c=cities[i];
+					var px=w/2+(lngToWorldX(c.lng)*scale-centerWx);
+					var py=h/2+(latToWorldY(c.lat)*scale-centerWy);
+					if(px<-20||py<-20||px>w+20||py>h+20){ continue; }
+					var marker=document.createElement('div');
+					marker.style.position='absolute';
+					marker.style.left=Math.round(px)+'px';
+					marker.style.top=Math.round(py)+'px';
+					marker.style.transform='translate(-50%,-100%)';
+					marker.style.background='rgba(255,255,255,0.9)';
+					marker.style.borderRadius='4px';
+					marker.style.padding='2px 6px';
+					marker.style.font='bold 12px sans-serif';
+					marker.style.color='#222';
+					marker.style.whiteSpace='nowrap';
+					marker.style.boxShadow='0 1px 3px rgba(0,0,0,0.4)';
+					marker.textContent=weatherIcon(c.condition)+' '+c.name+' '+Math.round(c.temperature)+unitSuffix;
+					container.appendChild(marker);
+				}
+			}
+		}),
 		TemperatureUnit:{CELSIUS:'CELSIUS',FAHRENHEIT:'FAHRENHEIT'}
 	};
 	// maps.event forwards to the target instance's own addListener/trigger
@@ -650,6 +764,8 @@ func handleMapsAPIStub(w http.ResponseWriter, r *http.Request) {
 		handleElevationStub(w, r)
 	case "/maps/api/directions/json":
 		handleDirectionsStub(w, r)
+	case "/maps/api/weather":
+		handleWeatherStub(w, r)
 	default:
 		log.Printf("maps.googleapis.com stub: unhandled path %s %s from %s", r.Method, r.URL.Path, realIP(r))
 		http.NotFound(w, r)
@@ -1307,6 +1423,196 @@ func parseOSRMRoutes(body []byte, stops []string) ([]googleRoute, string, error)
 		return nil, "ZERO_RESULTS", nil
 	}
 	return routes, "OK", nil
+}
+
+// weatherCity is one entry in weatherCities - a small curated set of
+// well-known world cities, used the same way WiiStreetU-Revival's own
+// documented approach does (a static public city list avoids a reverse-
+// geocode round trip per pan, per that project's NINTENDO-FEATURE-AUDIT.md),
+// just a hand-picked list here rather than importing the full Natural Earth
+// dataset for a feature this small. Nagahama is included because it's the
+// city Nintendo's own manual uses as its documented example.
+type weatherCity struct {
+	Name string
+	Lat  float64
+	Lng  float64
+}
+
+var weatherCities = []weatherCity{
+	{"Tokyo", 35.6762, 139.6503}, {"Nagahama", 35.3833, 136.2667}, {"Osaka", 34.6937, 135.5023},
+	{"Sapporo", 43.0618, 141.3545}, {"Fukuoka", 33.5904, 130.4017}, {"Seoul", 37.5665, 126.9780},
+	{"Beijing", 39.9042, 116.4074}, {"Shanghai", 31.2304, 121.4737}, {"Hong Kong", 22.3193, 114.1694},
+	{"Taipei", 25.0330, 121.5654}, {"Singapore", 1.3521, 103.8198}, {"Bangkok", 13.7563, 100.5018},
+	{"Manila", 14.5995, 120.9842}, {"Jakarta", -6.2088, 106.8456}, {"Ho Chi Minh City", 10.8231, 106.6297},
+	{"Mumbai", 19.0760, 72.8777}, {"New Delhi", 28.6139, 77.2090}, {"Dubai", 25.2048, 55.2708},
+	{"Istanbul", 41.0082, 28.9784}, {"Moscow", 55.7558, 37.6173}, {"Cairo", 30.0444, 31.2357},
+	{"Nairobi", -1.2921, 36.8219}, {"Cape Town", -33.9249, 18.4241}, {"Lagos", 6.5244, 3.3792},
+	{"London", 51.5074, -0.1278}, {"Paris", 48.8566, 2.3522}, {"Berlin", 52.5200, 13.4050},
+	{"Madrid", 40.4168, -3.7038}, {"Rome", 41.9028, 12.4964}, {"Amsterdam", 52.3676, 4.9041},
+	{"Vienna", 48.2082, 16.3738}, {"Athens", 37.9838, 23.7275}, {"Stockholm", 59.3293, 18.0686},
+	{"Oslo", 59.9139, 10.7522}, {"Helsinki", 60.1699, 24.9384}, {"Warsaw", 52.2297, 21.0122},
+	{"Dublin", 53.3498, -6.2603}, {"Lisbon", 38.7223, -9.1393}, {"Zurich", 47.3769, 8.5417},
+	{"Reykjavik", 64.1466, -21.9426}, {"New York", 40.7128, -74.0060}, {"Los Angeles", 34.0522, -118.2437},
+	{"Chicago", 41.8781, -87.6298}, {"Houston", 29.7604, -95.3698}, {"Miami", 25.7617, -80.1918},
+	{"San Francisco", 37.7749, -122.4194}, {"Seattle", 47.6062, -122.3321}, {"Toronto", 43.6532, -79.3832},
+	{"Vancouver", 49.2827, -123.1207}, {"Mexico City", 19.4326, -99.1332}, {"Honolulu", 21.3069, -157.8583},
+	{"Bogota", 4.7110, -74.0721}, {"Lima", -12.0464, -77.0428}, {"Santiago", -33.4489, -70.6693},
+	{"Buenos Aires", -34.6037, -58.3816}, {"Sao Paulo", -23.5505, -46.6333}, {"Rio de Janeiro", -22.9068, -43.1729},
+	{"Sydney", -33.8688, 151.2093}, {"Melbourne", -37.8136, 144.9631}, {"Auckland", -36.8485, 174.7633},
+	{"Perth", -31.9523, 115.8613}, {"Anchorage", 61.2181, -149.9003}, {"Reno", 39.5296, -119.8138},
+	{"Denver", 39.7392, -104.9903}, {"Dallas", 32.7767, -96.7970}, {"Atlanta", 33.7490, -84.3880},
+	{"Boston", 42.3601, -71.0589}, {"Washington DC", 38.9072, -77.0369}, {"Montreal", 45.5017, -73.5673},
+}
+
+// nearestWeatherCities returns up to n cities from weatherCities within
+// maxKM of (lat,lng), nearest first - the real client only shows weather at
+// low zoom (Config.Map.WEATHER_ZOOM_LEVEL=12, see
+// project_wiistreetu_jump_map_gamepad_only for how that constant survived
+// even though the display call itself didn't), so a city on the far side of
+// the globe from wherever the map happens to be panned should never appear
+// just because the curated list is sparse in that region.
+func nearestWeatherCities(lat, lng float64, n int, maxKM float64) []weatherCity {
+	type scored struct {
+		city weatherCity
+		km   float64
+	}
+	scoredCities := make([]scored, 0, len(weatherCities))
+	for _, c := range weatherCities {
+		km := haversineKM(lat, lng, c.Lat, c.Lng)
+		if km <= maxKM {
+			scoredCities = append(scoredCities, scored{c, km})
+		}
+	}
+	sort.Slice(scoredCities, func(i, j int) bool { return scoredCities[i].km < scoredCities[j].km })
+	if len(scoredCities) > n {
+		scoredCities = scoredCities[:n]
+	}
+	result := make([]weatherCity, len(scoredCities))
+	for i, s := range scoredCities {
+		result[i] = s.city
+	}
+	return result
+}
+
+func haversineKM(lat1, lng1, lat2, lng2 float64) float64 {
+	const earthRadiusKM = 6371.0
+	toRad := func(deg float64) float64 { return deg * math.Pi / 180 }
+	dLat := toRad(lat2 - lat1)
+	dLng := toRad(lng2 - lng1)
+	a := math.Sin(dLat/2)*math.Sin(dLat/2) +
+		math.Cos(toRad(lat1))*math.Cos(toRad(lat2))*math.Sin(dLng/2)*math.Sin(dLng/2)
+	return earthRadiusKM * 2 * math.Atan2(math.Sqrt(a), math.Sqrt(1-a))
+}
+
+// weatherCacheTTL is short, unlike bridgeCacheTTL's 14 days - actual weather
+// changes, so a stale cached reading is wrong in a way a stale map tile
+// isn't.
+const weatherCacheTTL = 30 * time.Minute
+
+// weatherConditionFromWMOCode buckets Open-Meteo's WMO weather codes (see
+// https://open-meteo.com/en/docs, "WMO Weather interpretation codes") into
+// the handful of icons the client needs to draw, rather than the client
+// having to know all ~28 WMO codes itself.
+func weatherConditionFromWMOCode(code int) string {
+	switch {
+	case code == 0:
+		return "clear"
+	case code <= 3:
+		return "cloudy"
+	case code == 45 || code == 48:
+		return "fog"
+	case code >= 51 && code <= 67:
+		return "rain"
+	case code >= 71 && code <= 86:
+		return "snow"
+	case code >= 95:
+		return "storm"
+	default:
+		return "cloudy"
+	}
+}
+
+type weatherCityResult struct {
+	Name        string  `json:"name"`
+	Lat         float64 `json:"lat"`
+	Lng         float64 `json:"lng"`
+	Temperature float64 `json:"temperature"`
+	Condition   string  `json:"condition"`
+}
+
+// handleWeatherStub answers this bridge's own /maps/api/weather (not a real
+// Google REST endpoint - Google discontinued the JS Maps API's weather
+// layer years before Nintendo's own data feed died, so there's no real
+// endpoint to bridge to even with a valid key; see mapsAPIStubBody's
+// WeatherLayer for the client side of this). Finds up to 3 curated cities
+// near the requested center and bridges each to Open-Meteo's free, keyless
+// current-weather API - same provider already used for elevation
+// (handleElevationStub), just a different endpoint.
+func handleWeatherStub(w http.ResponseWriter, r *http.Request) {
+	center := strings.TrimSpace(r.URL.Query().Get("center"))
+	latStr, lngStr, ok := strings.Cut(center, ",")
+	if !ok {
+		http.Error(w, "missing center", http.StatusBadRequest)
+		return
+	}
+	lat, err1 := strconv.ParseFloat(strings.TrimSpace(latStr), 64)
+	lng, err2 := strconv.ParseFloat(strings.TrimSpace(lngStr), 64)
+	if err1 != nil || err2 != nil {
+		http.Error(w, "invalid center", http.StatusBadRequest)
+		return
+	}
+	unit := strings.ToUpper(r.URL.Query().Get("unit"))
+	tempUnitParam := "celsius"
+	if unit == "FAHRENHEIT" {
+		tempUnitParam = "fahrenheit"
+	}
+
+	cities := nearestWeatherCities(lat, lng, 3, 800)
+	results := make([]weatherCityResult, 0, len(cities))
+	for _, city := range cities {
+		weatherURL := fmt.Sprintf("https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&current_weather=true&temperature_unit=%s",
+			city.Lat, city.Lng, tempUnitParam)
+		ctx := context.Background()
+		cacheKey := bridgeCacheKeyPrefix + "weather:" + tempUnitParam + ":" + city.Name
+		var body []byte
+		if cached, err := runtimeCacheClient.Get(ctx, cacheKey).Result(); err == nil {
+			body = []byte(cached)
+		} else {
+			fetched, _, err := bridgeUpstreamWithHeaders(weatherURL, map[string]string{"User-Agent": streetViewSearchUserAgent})
+			if err != nil {
+				log.Printf("weather bridge: %s from %s -> %v", weatherURL, realIP(r), err)
+				continue
+			}
+			body = fetched
+			if err := runtimeCacheClient.Set(ctx, cacheKey, body, weatherCacheTTL).Err(); err != nil {
+				log.Printf("weather cache: failed to store %s: %v", cacheKey, err)
+			}
+		}
+		var parsed struct {
+			CurrentWeather struct {
+				Temperature float64 `json:"temperature"`
+				WeatherCode int     `json:"weathercode"`
+			} `json:"current_weather"`
+		}
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			log.Printf("weather bridge: %s from %s -> parse failed: %v", weatherURL, realIP(r), err)
+			continue
+		}
+		results = append(results, weatherCityResult{
+			Name:        city.Name,
+			Lat:         city.Lat,
+			Lng:         city.Lng,
+			Temperature: parsed.CurrentWeather.Temperature,
+			Condition:   weatherConditionFromWMOCode(parsed.CurrentWeather.WeatherCode),
+		})
+	}
+	log.Printf("weather bridge: center=%.3f,%.3f from %s -> %d cities", lat, lng, realIP(r), len(results))
+
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	json.NewEncoder(w).Encode(struct {
+		Cities []weatherCityResult `json:"cities"`
+	}{Cities: results})
 }
 
 // writePlaceholderPNG writes a single flat-color PNG of the given size -
