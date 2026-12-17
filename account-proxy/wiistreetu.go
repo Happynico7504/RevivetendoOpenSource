@@ -439,8 +439,33 @@ window.google.maps=window.google.maps||{};
 			if(this.__idleTimer){ clearTimeout(this.__idleTimer); }
 			this.__idleTimer=setTimeout(function(){ self.trigger('idle'); }, 200);
 		},
+		// _refreshBackground used to fire a brand new /maps/api/staticmap
+		// image load on every single call - fine for setZoom/setMapTypeId
+		// (one call per press), but panBy/setCenter fire dozens of times
+		// per drag gesture (confirmed live 2026-12-17: 93 panBy + 169
+		// setCenter calls in one panning session), so continuous dragging
+		// queued a new full-size PNG fetch per pixel of movement, which is
+		// what made panning feel laggy/unreliable on real hardware. Throttle
+		// the actual image reload to one in flight per ~150ms; _center/
+		// _zoom themselves still update synchronously on every call (so
+		// anything reading getCenter()/getZoom() mid-drag, or the
+		// center_changed/idle events, are unaffected), only the expensive
+		// network image swap is coalesced, and it always reads the latest
+		// state when it finally fires rather than whatever was current when
+		// the throttle window opened.
 		_refreshBackground:function(){
 			var self=this;
+			if(this.__bgRefreshTimer){ return; }
+			var minInterval=150;
+			var elapsed=Date.now()-(this.__lastBgRefresh||0);
+			var delay=elapsed>=minInterval?0:(minInterval-elapsed);
+			this.__bgRefreshTimer=setTimeout(function(){
+				self.__bgRefreshTimer=null;
+				self.__lastBgRefresh=Date.now();
+				self._doRefreshBackground();
+			}, delay);
+		},
+		_doRefreshBackground:function(){
 			var w=this._div.offsetWidth||480, h=this._div.offsetHeight||270;
 			var zoom=this._zoom||2;
 			var lat=(this._center&&this._center._lat)||0, lng=(this._center&&this._center._lng)||0;
