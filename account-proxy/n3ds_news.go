@@ -28,7 +28,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 	"unicode/utf16"
 
 	"github.com/Happynico7504/badgearcade"
@@ -121,6 +120,36 @@ func withN3DSNews(base []byte) []byte {
 	return out
 }
 
+// n3dsNewsSerial computes n3dsNewsOnlyFile's own content hash (reused as its
+// cache key) and the BuildBOSS serial to pair with it.
+//
+// serial must be stable for unchanged content, not a fresh wall-clock value
+// every call - contrast withN3DSNews just above, which reuses a real
+// captured file's own existing serial rather than inventing one. The
+// previous time.Now().Unix() here reset on every account-proxy restart even
+// when the active notifications hadn't changed at all (n3dsNewsCache is
+// in-memory, so a restart always misses it once) - a plausible cause of
+// "the same message arrives over and over" on 3DS, the exact same class of
+// bug as encodeWiiUSysMsgFile's DataId (see its comment: a real console
+// silently skipped a low/stale-looking value, implying the reverse also
+// holds - an unstable one looks perpetually new). Combining the highest
+// active message's own NsDataID (grows only when a genuinely new message
+// appears, never on a mere restart) with the content hash's own bits keeps
+// this both stable across restarts and distinct per actual active message
+// set.
+func n3dsNewsSerial(news []badgearcade.BOSSPayload) (hash []byte, serial uint64) {
+	h := sha256.New()
+	var maxNsDataID uint32
+	for _, p := range news {
+		fmt.Fprintf(h, "|%d|%x", p.NsDataID, p.Content)
+		if p.NsDataID > maxNsDataID {
+			maxNsDataID = p.NsDataID
+		}
+	}
+	sum := h.Sum(nil)
+	return sum, uint64(maxNsDataID)<<32 | uint64(binary.BigEndian.Uint32(sum[:4]))
+}
+
 // n3dsNewsOnlyFile is a BOSS file carrying just the notifications, for tasks
 // we have no content of our own for (NZOffPg); nil when there are none.
 func n3dsNewsOnlyFile() []byte {
@@ -128,11 +157,8 @@ func n3dsNewsOnlyFile() []byte {
 	if len(news) == 0 {
 		return nil
 	}
-	h := sha256.New()
-	for _, p := range news {
-		fmt.Fprintf(h, "|%d|%x", p.NsDataID, p.Content)
-	}
-	key := "only" + string(h.Sum(nil))
+	sum, serial := n3dsNewsSerial(news)
+	key := "only" + string(sum)
 	if v, ok := n3dsNewsCache.Load(key); ok {
 		return v.([]byte)
 	}
@@ -141,7 +167,7 @@ func n3dsNewsOnlyFile() []byte {
 		log.Printf("3ds news: %v", err)
 		return nil
 	}
-	out, err := badgearcade.BuildBOSS(k, uint64(time.Now().Unix()), news, nil)
+	out, err := badgearcade.BuildBOSS(k, serial, news, nil)
 	if err != nil {
 		log.Printf("3ds news: build: %v", err)
 		return nil

@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
+	"github.com/Happynico7504/badgearcade"
 )
 
 // TestSysMsgFilenameMatchesDataId verifies the invariant every genuine
@@ -82,5 +84,38 @@ func TestXmlEscapeMessageMatchesGenuineExamples(t *testing.T) {
 		if got != c.want {
 			t.Errorf("xmlEscapeMessage(%q) = %q, want %q", c.in, got, c.want)
 		}
+	}
+}
+
+// TestN3dsNewsSerialStable verifies n3dsNewsSerial is a pure function of its
+// content (no time.Now() or other non-determinism): the actual bug report
+// ("the same message arrives over and over" on 3DS) traced to a serial that
+// used to change on every account-proxy restart even when the active
+// notifications hadn't changed at all.
+func TestN3dsNewsSerialStable(t *testing.T) {
+	news := []badgearcade.BOSSPayload{
+		{ProgramID: n3dsNewsTitleID, ContentDataType: n3dsNewsContentDataType, NsDataID: n3dsNewsNsDataIDBase + 7, Version: 1, Content: []byte("hello")},
+		{ProgramID: n3dsNewsTitleID, ContentDataType: n3dsNewsContentDataType, NsDataID: n3dsNewsNsDataIDBase + 3, Version: 1, Content: []byte("world")},
+	}
+	hash1, serial1 := n3dsNewsSerial(news)
+	hash2, serial2 := n3dsNewsSerial(news)
+	if serial1 != serial2 {
+		t.Fatalf("serial changed across calls with identical content: %d vs %d", serial1, serial2)
+	}
+	if string(hash1) != string(hash2) {
+		t.Fatalf("hash changed across calls with identical content")
+	}
+	if serial1>>32 != n3dsNewsNsDataIDBase+7 {
+		t.Fatalf("serial's upper bits should be the highest NsDataID (%d), got %d", n3dsNewsNsDataIDBase+7, serial1>>32)
+	}
+
+	// Different content must produce a different serial, so genuinely new
+	// messages are still recognized as new.
+	news2 := append(append([]badgearcade.BOSSPayload{}, news...), badgearcade.BOSSPayload{
+		ProgramID: n3dsNewsTitleID, ContentDataType: n3dsNewsContentDataType, NsDataID: n3dsNewsNsDataIDBase + 9, Version: 1, Content: []byte("new message"),
+	})
+	_, serial3 := n3dsNewsSerial(news2)
+	if serial3 == serial1 {
+		t.Fatalf("serial did not change when content changed")
 	}
 }
