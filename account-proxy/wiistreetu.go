@@ -184,6 +184,23 @@ func handleWiiStreetURecommendData(w http.ResponseWriter, r *http.Request, fsPat
 		}
 		data[key] = filtered
 	}
+	// lab_kun/nazo_obj are the "Mysterious Traveler"/hidden-object data (see
+	// gm.data.RecommendData.getStarData in MargeFile03.js and the "star" hint
+	// rendering in MargeFile10.js) - they key their panoid under "panoid"
+	// rather than spot/hidden_spot's "panoidsv", but the same dead-panoid
+	// problem applies equally.
+	for _, key := range []string{"lab_kun", "nazo_obj"} {
+		msg, ok := data[key]
+		if !ok {
+			continue
+		}
+		filtered, err := filterStreetViewSpotsByField(msg, "panoid")
+		if err != nil {
+			log.Printf("whx CDN: data.json %q filter failed: %v, keeping unfiltered", key, err)
+			continue
+		}
+		data[key] = filtered
+	}
 	out, err := json.Marshal(data)
 	if err != nil {
 		log.Printf("whx CDN: data.json re-marshal failed: %v, serving unfiltered", err)
@@ -202,6 +219,13 @@ func handleWiiStreetURecommendData(w http.ResponseWriter, r *http.Request, fsPat
 // individual lookup is itself cached (see streetViewPanoIDIsReal), so only
 // the very first request after a deploy pays this cost.
 func filterStreetViewSpots(raw json.RawMessage) (json.RawMessage, error) {
+	return filterStreetViewSpotsByField(raw, "panoidsv")
+}
+
+// filterStreetViewSpotsByField is filterStreetViewSpots generalized over the
+// field name an entry's panoid is stored under - see handleWiiStreetURecommendData's
+// lab_kun/nazo_obj loop for why this is needed.
+func filterStreetViewSpotsByField(raw json.RawMessage, panoIDField string) (json.RawMessage, error) {
 	var spots []map[string]interface{}
 	if err := json.Unmarshal(raw, &spots); err != nil {
 		return nil, err
@@ -211,7 +235,7 @@ func filterStreetViewSpots(raw json.RawMessage) (json.RawMessage, error) {
 	sem := make(chan struct{}, 8)
 	var wg sync.WaitGroup
 	for i, spot := range spots {
-		panoID, _ := spot["panoidsv"].(string)
+		panoID, _ := spot[panoIDField].(string)
 		if panoID == "" {
 			continue
 		}
@@ -247,6 +271,9 @@ const streetViewPanoIDValidTTL = 28 * 24 * time.Hour
 // a dead panoid from the captured spot list isn't re-probed against Google
 // on every single data.json request.
 func streetViewPanoIDIsReal(panoID string) bool {
+	if _, ok := offlineStreetViewPanos[panoID]; ok {
+		return true
+	}
 	ctx := context.Background()
 	cacheKey := "wiistreetu:panovalid:" + panoID
 	if cached, err := runtimeCacheClient.Get(ctx, cacheKey).Result(); err == nil {
@@ -1055,6 +1082,12 @@ const mapsImageMaxDim = 2048
 // stalling the request (and, transitively, the real client's own loading UI).
 var bridgeHTTPClient = &http.Client{Timeout: 6 * time.Second}
 
+// bridgeUpstreamTimeout is bridgeUpstreamWithHeaders' own per-request
+// context deadline - a belt-and-suspenders bound on top of
+// bridgeHTTPClient.Timeout above, deliberately shorter so it's always the
+// one that actually fires.
+const bridgeUpstreamTimeout = 5 * time.Second
+
 // mapsBridgeQuery rewrites the real client's own query params for a genuine
 // Maps Static/Street View Static API request: it builds client=/signature=/
 // channel= for Nintendo's long-dead "Maps API for Business" program (see
@@ -1181,7 +1214,9 @@ func bridgeUpstreamWithHeaders(upstreamURL string, headers map[string]string) ([
 		}
 		mapsAPIPacingDelay()
 	}
-	req, err := http.NewRequest(http.MethodGet, upstreamURL, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), bridgeUpstreamTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, upstreamURL, nil)
 	if err != nil {
 		return nil, "", err
 	}
@@ -1194,8 +1229,16 @@ func bridgeUpstreamWithHeaders(upstreamURL string, headers map[string]string) ([
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// Read (and so fully drain) the body before logging/returning in
+		// every branch here - leaving it partially read on a keep-alive
+		// connection before Close() prevents the transport from cleanly
+		// reusing or releasing the underlying socket.
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 		if isMapsAPI && resp.StatusCode == http.StatusForbidden {
-			bodyPeek, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+			bodyPeek := body
+			if len(bodyPeek) > 1024 {
+				bodyPeek = bodyPeek[:1024]
+			}
 			log.Printf("maps.googleapis.com bridge: got 403 for %s - body: %s", redactMapsAPIKey(upstreamURL), bodyPeek)
 			mapsAPIQuotaCooldown.Store(time.Now().Add(mapsAPIQuotaCooldownDuration).UnixNano())
 			log.Printf("maps.googleapis.com bridge: got 403, serving error tiles for %s", mapsAPIQuotaCooldownDuration)
@@ -2631,7 +2674,9 @@ func streetViewLegacyMetadataLookup(lat, lng float64, radius int) ([]byte, error
 			`[null,["en","en"],null,null,null,null,null,null,[2],null,[[[2,true,2]]]],`+
 			`[[1,2,3,4,6,8,12],null,null,null,[],[]]]`,
 		lat, lng, radius)
-	req, err := http.NewRequest(http.MethodPost,
+	ctx, cancel := context.WithTimeout(context.Background(), bridgeUpstreamTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		"https://maps.googleapis.com/$rpc/google.internal.maps.mapsjs.v1.MapsJsInternalService/SingleImageSearch",
 		strings.NewReader(post))
 	if err != nil {
