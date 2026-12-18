@@ -646,23 +646,35 @@ window.google.maps=window.google.maps||{};
 			}
 			this._repositionTiles();
 		},
-		// Loading every newly-needed tile the instant it's known (e.g. ~15-20
-		// at once right after a zoom change) fired that many simultaneous
-		// Static Maps requests - confirmed live 2026-12-18 via
-		// account-proxy.log: a burst of HTTP 403s right at that moment,
-		// Google's per-second quota on this key, which then made even
-		// OTHER screens' maps.googleapis.com calls get denied too since
-		// it's a per-key not per-endpoint limit. Queue new tile loads and
-		// drain the queue slowly instead of firing them all at once.
+		// Loading every newly-needed tile the instant it's known (e.g.
+		// ~15-20 at once right after a zoom change) fired that many
+		// simultaneous Static Maps requests - confirmed live 2026-12-18
+		// via account-proxy.log: a burst of HTTP 403s right at that
+		// moment, Google's per-second quota on this key. That's now
+		// handled server-side instead (mapsAPIRateLimiter in
+		// account-proxy's Go code paces our actual outbound requests to
+		// maps.googleapis.com to a fixed rate, shared across every
+		// player), so pacing it AGAIN here client-side just added
+		// needless latency on top with no real benefit - confirmed live
+		// 2026-12-18 that it made panning feel unnecessarily slow. Keep
+		// the queue for its ordering (center-outward, see toLoad.sort
+		// above) and its stale-tile skip below, but drain it immediately
+		// instead of one tile every 120ms.
 		_enqueueTileLoad:function(key, tx, ty, zoom, mapType){
 			if(!this._tileQueue){ this._tileQueue=[]; }
 			this._tileQueue.push({key:key, tx:tx, ty:ty, zoom:zoom, mapType:mapType});
 			this._drainTileQueue();
 		},
 		_drainTileQueue:function(){
+			if(this.__drainingTileQueue){ return; }
+			this.__drainingTileQueue=true;
+			while(this._tileQueue && this._tileQueue.length>0){
+				this._drainOneTile();
+			}
+			this.__drainingTileQueue=false;
+		},
+		_drainOneTile:function(){
 			var self=this;
-			if(this.__tileQueueTimer){ return; }
-			if(!this._tileQueue||this._tileQueue.length===0){ return; }
 			var item=this._tileQueue.shift();
 			var tile=this._tiles[item.key];
 			// The slot may have been removed (tile fell out of view again
@@ -670,7 +682,6 @@ window.google.maps=window.google.maps||{};
 			// _doRefreshBackground pass for a different zoom/mapType -
 			// either way, this queued load is stale, skip it.
 			if(!tile || tile.zoom!==item.zoom || tile.mapType!==item.mapType || !this._div){
-				this.__tileQueueTimer=setTimeout(function(){ self.__tileQueueTimer=null; self._drainTileQueue(); }, 0);
 				return;
 			}
 			var img=document.createElement('img');
@@ -680,9 +691,8 @@ window.google.maps=window.google.maps||{};
 			img.onerror=function(){
 				// Don't leave a stuck error tile forever - drop the slot so
 				// the next _doRefreshBackground pass (still throttled to
-				// ~150ms, plus this queue's own spacing) sees it as needed
-				// again and retries instead of permanently caching the
-				// failure.
+				// ~150ms) sees it as needed again and retries instead of
+				// permanently caching the failure.
 				if(self._tiles[item.key]===tile){
 					if(img.parentNode){ img.parentNode.removeChild(img); }
 					delete self._tiles[item.key];
@@ -695,7 +705,6 @@ window.google.maps=window.google.maps||{};
 			this._div.appendChild(img);
 			tile.img=img;
 			this._repositionTiles();
-			this.__tileQueueTimer=setTimeout(function(){ self.__tileQueueTimer=null; self._drainTileQueue(); }, 120);
 		}
 	}, function(div, options){
 		this._div=div;
