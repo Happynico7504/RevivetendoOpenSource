@@ -1085,13 +1085,40 @@ func (rl *rateLimiter) wait() {
 	<-rl.tokens
 }
 
+// tryAcquire is wait's non-blocking counterpart: true if a token was free
+// right now, false (taking nothing) otherwise.
+func (rl *rateLimiter) tryAcquire() bool {
+	select {
+	case <-rl.tokens:
+		return true
+	default:
+		return false
+	}
+}
+
 // bridgeUpstreamWithHeaders is bridgeUpstream's counterpart for requests
 // that need extra request headers - currently just
 // nativeStreetViewUserAgent, see fetchNativeStreetViewTile's doc comment for
 // why that's required.
 func bridgeUpstreamWithHeaders(upstreamURL string, headers map[string]string) ([]byte, string, error) {
-	if strings.Contains(upstreamURL, "maps.googleapis.com") {
-		mapsAPIRateLimiter.wait()
+	// A BLOCKING wait() here (the original fix for the quota-exhaustion
+	// bleed-through, see mapsAPIRateLimiter's doc comment) stalls the whole
+	// HTTP response - fine for one caller, but once the client-side tile
+	// queue started draining a whole burst of newly-needed tiles at once
+	// instead of pacing them (see _drainTileQueue's doc comment,
+	// 2026-12-18), a big burst meant later tiles in that burst could wait
+	// several seconds for a token - long enough that the real Wii U
+	// GamePad's own request timeout gave up first, which looked exactly
+	// like both real tiles AND the error-tile fallback failing to load at
+	// all (the error tile is served from this same, now-stalled, call).
+	// A non-blocking try keeps our own response fast no matter how big the
+	// burst is: no free token right now just means this particular
+	// request serves (or is treated as) an error tile immediately, and the
+	// client's own next _doRefreshBackground pass retries it - still
+	// bounding real Google traffic to the same rate, just never at the
+	// cost of a stuck/timed-out response.
+	if strings.Contains(upstreamURL, "maps.googleapis.com") && !mapsAPIRateLimiter.tryAcquire() {
+		return nil, "", fmt.Errorf("rate limited, try again")
 	}
 	req, err := http.NewRequest(http.MethodGet, upstreamURL, nil)
 	if err != nil {
