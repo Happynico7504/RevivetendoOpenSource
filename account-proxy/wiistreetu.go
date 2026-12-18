@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -609,10 +610,10 @@ window.google.maps=window.google.maps||{};
 		// simultaneous Static Maps requests - confirmed live 2026-12-18
 		// via account-proxy.log: a burst of HTTP 403s right at that
 		// moment, Google's per-second quota on this key. That's now
-		// handled server-side instead (mapsAPIRateLimiter in
-		// account-proxy's Go code paces our actual outbound requests to
-		// maps.googleapis.com to a fixed rate, shared across every
-		// player), so pacing it AGAIN here client-side just added
+		// handled server-side instead (mapsAPIQuotaCooldown in
+		// account-proxy's Go code reacts to a real 403 from Google,
+		// shared across every player), so pacing it AGAIN here client-side
+		// just added
 		// needless latency on top with no real benefit - confirmed live
 		// 2026-12-18 that it made panning feel unnecessarily slow. Keep
 		// the queue for its ordering (center-outward, see toLoad.sort
@@ -1045,91 +1046,35 @@ func bridgeUpstream(url string) ([]byte, string, error) {
 	return bridgeUpstreamWithHeaders(url, nil)
 }
 
-// mapsAPIRateLimiter caps our own outbound request rate to maps.googleapis.com
-// to a conservative, steady pace. Confirmed live 2026-12-18: the tile grid
-// (account-proxy/wiistreetu.go's client-side Map code) staggers requests from
-// any ONE player, but the actual Google Maps Platform quota is per-key, shared
-// across every player's console - several players loading tiles around the
-// same time, or one player's burst on first opening a map view, tripped a
-// sustained wall of HTTP 403s (quota exceeded) that a naive client-side retry
-// only made worse, since each retry was itself another request counted
-// against the same already-exhausted quota. This gates only the actual
-// network call (not a cache hit, see bridgeUpstreamCached - most tiles any
-// player revisits are already cached forever, so this limiter is only ever
-// in play for genuinely new/uncached tiles), so every caller - regardless of
-// which player or endpoint - shares one real, bounded request rate instead
-// of hoping its own pacing is enough. Raised from the original conservative
-// 3/s to 10/s, then to 100/s (both per explicit instruction, 2026-12-18) -
-// the latter after confirming live that 10/s still produced the occasional
-// immediate error tile in ordinary play, not just rare hard bursts. The
-// client side is intentionally left uncapped (see _drainTileQueue's doc
-// comment) and tryAcquire (not a blocking wait, see
-// bridgeUpstreamWithHeaders) means a burst beyond this rate degrades to a
-// quick, retried error tile rather than a stuck response either way, so
-// raising this is a quota-exhaustion risk to watch for in
-// account-proxy.log (grep "upstream status 403"), not a correctness one.
-var mapsAPIRateLimiter = newRateLimiter(100, 1*time.Second)
+// mapsAPIQuotaCooldown replaces the earlier fixed-rate limiter (3/s, then
+// 10/s, then 100/s - all per explicit instruction, 2026-12-18): a hard cap
+// low enough to always avoid Google's real per-key quota also meant
+// serving occasional immediate error tiles in perfectly ordinary play, not
+// just rare hard bursts, since the real quota (per Google's own guidance -
+// see https://developers.google.com/maps/optimize-web-services) is a
+// per-second bucket with no lasting penalty once a request stops exceeding
+// it - a single request getting a 403 doesn't mean the next one will too.
+// So instead of guessing a safe steady rate, this lets every request
+// through normally and only reacts to a REAL 403 from Google: once that
+// happens, every request for mapsAPIQuotaCooldownDuration serves an
+// immediate error tile with no upstream attempt at all (giving the quota
+// bucket time to recover instead of hammering it with more requests while
+// it's exhausted), then resumes trying upstream normally. Per explicit
+// instruction 2026-12-18.
+var mapsAPIQuotaCooldown atomic.Int64 // unix nanoseconds; 0 or past = not in cooldown
 
-type rateLimiter struct {
-	tokens chan struct{}
-}
-
-func newRateLimiter(burst int, interval time.Duration) *rateLimiter {
-	rl := &rateLimiter{tokens: make(chan struct{}, burst)}
-	for i := 0; i < burst; i++ {
-		rl.tokens <- struct{}{}
-	}
-	go func() {
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for range ticker.C {
-			select {
-			case rl.tokens <- struct{}{}:
-			default:
-			}
-		}
-	}()
-	return rl
-}
-
-func (rl *rateLimiter) wait() {
-	<-rl.tokens
-}
-
-// tryAcquire is wait's non-blocking counterpart: true if a token was free
-// right now, false (taking nothing) otherwise.
-func (rl *rateLimiter) tryAcquire() bool {
-	select {
-	case <-rl.tokens:
-		return true
-	default:
-		return false
-	}
-}
+const mapsAPIQuotaCooldownDuration = 15 * time.Second
 
 // bridgeUpstreamWithHeaders is bridgeUpstream's counterpart for requests
 // that need extra request headers - currently just
 // nativeStreetViewUserAgent, see fetchNativeStreetViewTile's doc comment for
 // why that's required.
 func bridgeUpstreamWithHeaders(upstreamURL string, headers map[string]string) ([]byte, string, error) {
-	// A BLOCKING wait() here (the original fix for the quota-exhaustion
-	// bleed-through, see mapsAPIRateLimiter's doc comment) stalls the whole
-	// HTTP response - fine for one caller, but once the client-side tile
-	// queue started draining a whole burst of newly-needed tiles at once
-	// instead of pacing them (see _drainTileQueue's doc comment,
-	// 2026-12-18), a big burst meant later tiles in that burst could wait
-	// several seconds for a token - long enough that the real Wii U
-	// GamePad's own request timeout gave up first, which looked exactly
-	// like both real tiles AND the error-tile fallback failing to load at
-	// all (the error tile is served from this same, now-stalled, call).
-	// A non-blocking try keeps our own response fast no matter how big the
-	// burst is: no free token right now just means this particular
-	// request serves (or is treated as) an error tile immediately, and the
-	// client's own next _doRefreshBackground pass retries it - still
-	// bounding real Google traffic to the same rate, just never at the
-	// cost of a stuck/timed-out response.
-	if strings.Contains(upstreamURL, "maps.googleapis.com") && !mapsAPIRateLimiter.tryAcquire() {
-		return nil, "", fmt.Errorf("rate limited, try again")
+	isMapsAPI := strings.Contains(upstreamURL, "maps.googleapis.com")
+	if isMapsAPI {
+		if until := mapsAPIQuotaCooldown.Load(); until != 0 && time.Now().UnixNano() < until {
+			return nil, "", fmt.Errorf("maps API in quota cooldown")
+		}
 	}
 	req, err := http.NewRequest(http.MethodGet, upstreamURL, nil)
 	if err != nil {
@@ -1144,6 +1089,10 @@ func bridgeUpstreamWithHeaders(upstreamURL string, headers map[string]string) ([
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if isMapsAPI && resp.StatusCode == http.StatusForbidden {
+			mapsAPIQuotaCooldown.Store(time.Now().Add(mapsAPIQuotaCooldownDuration).UnixNano())
+			log.Printf("maps.googleapis.com bridge: got 403, serving error tiles for %s", mapsAPIQuotaCooldownDuration)
+		}
 		return nil, "", fmt.Errorf("upstream status %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
