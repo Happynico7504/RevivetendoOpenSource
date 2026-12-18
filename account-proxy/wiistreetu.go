@@ -1007,11 +1007,54 @@ func bridgeUpstream(url string) ([]byte, string, error) {
 	return bridgeUpstreamWithHeaders(url, nil)
 }
 
+// mapsAPIRateLimiter caps our own outbound request rate to maps.googleapis.com
+// to a conservative, steady pace. Confirmed live 2026-12-18: the tile grid
+// (account-proxy/wiistreetu.go's client-side Map code) staggers requests from
+// any ONE player, but the actual Google Maps Platform quota is per-key, shared
+// across every player's console - several players loading tiles around the
+// same time, or one player's burst on first opening a map view, tripped a
+// sustained wall of HTTP 403s (quota exceeded) that a naive client-side retry
+// only made worse, since each retry was itself another request counted
+// against the same already-exhausted quota. This blocks the actual network
+// call (not a cache hit, see bridgeUpstreamCached) until a token is free,
+// so every caller - regardless of which player or endpoint - shares one
+// real, bounded request rate instead of hoping its own pacing is enough.
+var mapsAPIRateLimiter = newRateLimiter(3, 1*time.Second)
+
+type rateLimiter struct {
+	tokens chan struct{}
+}
+
+func newRateLimiter(burst int, interval time.Duration) *rateLimiter {
+	rl := &rateLimiter{tokens: make(chan struct{}, burst)}
+	for i := 0; i < burst; i++ {
+		rl.tokens <- struct{}{}
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for range ticker.C {
+			select {
+			case rl.tokens <- struct{}{}:
+			default:
+			}
+		}
+	}()
+	return rl
+}
+
+func (rl *rateLimiter) wait() {
+	<-rl.tokens
+}
+
 // bridgeUpstreamWithHeaders is bridgeUpstream's counterpart for requests
 // that need extra request headers - currently just
 // nativeStreetViewUserAgent, see fetchNativeStreetViewTile's doc comment for
 // why that's required.
 func bridgeUpstreamWithHeaders(upstreamURL string, headers map[string]string) ([]byte, string, error) {
+	if strings.Contains(upstreamURL, "maps.googleapis.com") {
+		mapsAPIRateLimiter.wait()
+	}
 	req, err := http.NewRequest(http.MethodGet, upstreamURL, nil)
 	if err != nil {
 		return nil, "", err
