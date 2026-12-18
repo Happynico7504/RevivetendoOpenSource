@@ -2598,6 +2598,10 @@ type streetViewLegacyPanoInfo struct {
 	// of its own) can still report a real position instead of handleStreetViewMetaStub's
 	// "0,0" fallback.
 	Lat, Lng float64
+
+	// ImageDate is the pano's own real capture date ("YYYY-MM"), or "" if
+	// extractStreetViewImageDate couldn't find it - see its doc comment.
+	ImageDate string
 }
 
 // streetViewLegacyLink mirrors the {panoId, yawDeg, scene} shape the real
@@ -2730,6 +2734,7 @@ func parseStreetViewLegacyPanoInfo(body []byte) (*streetViewLegacyPanoInfo, erro
 		Links:       extractStreetViewLinks(entry),
 		Lat:         lat,
 		Lng:         lng,
+		ImageDate:   extractStreetViewImageDate(entry),
 	}, nil
 }
 
@@ -2770,6 +2775,39 @@ func extractStreetViewPosition(entry []interface{}) (lat, lng float64) {
 		return 0, 0
 	}
 	return latF, lngF
+}
+
+// extractStreetViewImageDate pulls the real capture date out of a parsed
+// pano entry - confirmed 2026-12-18 against a real response:
+//
+//	entry[6][7] = [year, month]
+//
+// Returns "" (not a guess) if this entry doesn't have the expected shape, so
+// callers fall back to their own default rather than serving a fabricated
+// date.
+func extractStreetViewImageDate(entry []interface{}) string {
+	e6, ok := jsonArrIdx(entry, 6)
+	if !ok {
+		return ""
+	}
+	dateVal, ok := jsonArrIdx(e6, 7)
+	if !ok {
+		return ""
+	}
+	yearVal, ok := jsonArrIdx(dateVal, 0)
+	if !ok {
+		return ""
+	}
+	monthVal, ok := jsonArrIdx(dateVal, 1)
+	if !ok {
+		return ""
+	}
+	year, ok1 := yearVal.(float64)
+	month, ok2 := monthVal.(float64)
+	if !ok1 || !ok2 {
+		return ""
+	}
+	return fmt.Sprintf("%04d-%02d", int(year), int(month))
 }
 
 // extractStreetViewLinks pulls the walkable-neighbor Links array out of a
@@ -3237,6 +3275,7 @@ func handleStreetViewMetaStub(w http.ResponseWriter, q url.Values) {
 		meta.Data.TileWidth = info.TileWidth
 		meta.Data.TileHeight = info.TileHeight
 		meta.Data.Copyright = "(c) Google"
+		meta.Data.ImageDate = info.ImageDate
 		for _, link := range info.Links {
 			meta.Links = append(meta.Links, cbkLink{PanoID: link.PanoID, YawDeg: link.YawDeg})
 		}
@@ -3251,7 +3290,7 @@ func handleStreetViewMetaStub(w http.ResponseWriter, q url.Values) {
 		meta.Data.ImageHeight = cbkStreetViewImageHeight
 		meta.Data.TileWidth = cbkStreetViewTileSize
 		meta.Data.TileHeight = cbkStreetViewTileSize
-		meta.Data.Copyright = "(c) Pretendo Bridge placeholder"
+		meta.Data.Copyright = "(c) Revivetendo"
 	}
 
 	if ll := q.Get("ll"); ll != "" {
@@ -3268,7 +3307,14 @@ func handleStreetViewMetaStub(w http.ResponseWriter, q url.Values) {
 		meta.Location.Lng, meta.Location.OriginalLng = "0", "0"
 	}
 	meta.Projection.ProjectionType = "spherical"
-	meta.Data.ImageDate = "2026-12"
+	// extractStreetViewImageDate (above) already set the real capture date
+	// whenever it resolved - this is only a last-resort fallback for the
+	// synthetic-metadata path or a real pano whose response didn't have the
+	// expected date shape, matching cbkStreetViewImageWidth/Height's own
+	// fixed placeholder values right above.
+	if meta.Data.ImageDate == "" {
+		meta.Data.ImageDate = "2013-01"
+	}
 
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	if err := json.NewEncoder(w).Encode(meta); err != nil {
