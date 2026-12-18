@@ -529,16 +529,41 @@ window.google.maps=window.google.maps||{};
 		// no fetched map imagery at all, not even a cheap single image
 		// (explicit instruction 2026-12-18: the title screen specifically
 		// should never show a map).
-		// document.elementFromPoint at the div's own center is a cheap,
-		// reliable "is this actually the topmost visible content here"
-		// check: it returns something outside this._div whenever another
-		// view is drawn on top of it.
+		// A first attempt checked whether document.elementFromPoint at the
+		// div's exact center was this._div itself - broke the real,
+		// actually-foreground map view too (confirmed live 2026-12-18 via
+		// the real client HTML: map-gp.html deliberately overlays its own
+		// #icon-map-center-container - a sibling of the map div, not a
+		// child - dead center over the map, so the center pixel is never
+		// the map div even when the map view genuinely is what's shown).
+		// Every screen in this game is its own container with an id
+		// ending "-view" (confirmed against the full list in index-gp.html:
+		// title-view, map-view, sv-view, ...), so instead of requiring the
+		// exact hit element to be this._div, sample several points and
+		// check whether whichever one of THEM resolves to the SAME owning
+		// -view container - tolerating the map's own buttons/icons
+		// overlaid on itself, while still correctly detecting a
+		// completely different view (title-view) drawn on top instead.
+		_viewRootFor:function(el){
+			while(el && el.nodeType===1){
+				if(el.id && /-view$/.test(el.id)){ return el; }
+				el=el.parentNode;
+			}
+			return null;
+		},
 		_isForeground:function(){
 			if(!this._div || !this._div.offsetParent){ return false; }
 			var rect=this._div.getBoundingClientRect();
 			if(rect.width<=0 || rect.height<=0){ return false; }
-			var topEl=document.elementFromPoint(rect.left+rect.width/2, rect.top+rect.height/2);
-			return !!topEl && (topEl===this._div || this._div.contains(topEl));
+			var myRoot=this._viewRootFor(this._div);
+			if(!myRoot){ return true; }
+			var points=[[0.5,0.5],[0.1,0.1],[0.9,0.1],[0.1,0.9],[0.9,0.9]];
+			for(var i=0;i<points.length;i++){
+				var x=rect.left+rect.width*points[i][0], y=rect.top+rect.height*points[i][1];
+				var topEl=document.elementFromPoint(x,y);
+				if(topEl && this._viewRootFor(topEl)===myRoot){ return true; }
+			}
+			return false;
 		},
 		_clearTiles:function(){
 			if(!this._tiles){ return; }
