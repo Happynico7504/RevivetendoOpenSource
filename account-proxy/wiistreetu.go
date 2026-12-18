@@ -2602,6 +2602,13 @@ type streetViewLegacyPanoInfo struct {
 	// ImageDate is the pano's own real capture date ("YYYY-MM"), or "" if
 	// extractStreetViewImageDate couldn't find it - see its doc comment.
 	ImageDate string
+
+	// PanoYawDeg/TiltYawDeg/TiltPitchDeg are the pano's own real capture
+	// orientation - see extractStreetViewOrientation's doc comment.
+	// HasOrientation is false (all three left zero) if that extraction
+	// failed, same "don't fabricate a value" convention as ImageDate.
+	PanoYawDeg, TiltYawDeg, TiltPitchDeg float64
+	HasOrientation                      bool
 }
 
 // streetViewLegacyLink mirrors the {panoId, yawDeg, scene} shape the real
@@ -2721,20 +2728,25 @@ func parseStreetViewLegacyPanoInfo(body []byte) (*streetViewLegacyPanoInfo, erro
 	}
 
 	lat, lng := extractStreetViewPosition(entry)
+	panoYaw, tiltYaw, tiltPitch, hasOrientation := extractStreetViewOrientation(entry)
 
 	return &streetViewLegacyPanoInfo{
-		PanoID:      panoID,
-		ZoomLevels:  len(levels),
-		ImageWidth:  imgW,
-		ImageHeight: imgH,
-		TileWidth:   tileW,
-		TileHeight:  tileH,
-		Zoom0Width:  zoom0W,
-		Zoom0Height: zoom0H,
-		Links:       extractStreetViewLinks(entry),
-		Lat:         lat,
-		Lng:         lng,
-		ImageDate:   extractStreetViewImageDate(entry),
+		PanoID:         panoID,
+		ZoomLevels:     len(levels),
+		ImageWidth:     imgW,
+		ImageHeight:    imgH,
+		TileWidth:      tileW,
+		TileHeight:     tileH,
+		Zoom0Width:     zoom0W,
+		Zoom0Height:    zoom0H,
+		Links:          extractStreetViewLinks(entry),
+		Lat:            lat,
+		Lng:            lng,
+		ImageDate:      extractStreetViewImageDate(entry),
+		PanoYawDeg:     panoYaw,
+		TiltYawDeg:     tiltYaw,
+		TiltPitchDeg:   tiltPitch,
+		HasOrientation: hasOrientation,
 	}, nil
 }
 
@@ -2808,6 +2820,65 @@ func extractStreetViewImageDate(entry []interface{}) string {
 		return ""
 	}
 	return fmt.Sprintf("%04d-%02d", int(year), int(month))
+}
+
+// extractStreetViewOrientation pulls a pano's own real capture
+// orientation - heading/pitch/roll, confirmed 2026-12-18 against a real
+// response at entry[5][0][1][2] = [heading, pitchRaw, roll] (independently
+// confirmed against the streetlevel Python library's parser, which reads
+// this exact path for the same undocumented endpoint) - and converts it to
+// the historical cbk Projection field shapes
+// (pano_yaw_deg/tilt_yaw_deg/tilt_pitch_deg) SvModel._adjustPanoramaTiles
+// reads directly off the metadata response and passes straight to the
+// native sphere renderer's setPanoTiltParams. These were never populated
+// before (always the Go zero value), so the renderer always rotated the
+// panorama image itself as if its heading were 0 - independent of (and
+// NOT a fix to) the separate, already-correct real link/arrow headings
+// extractStreetViewLinks reads elsewhere; this only corrects the image's
+// own rotation, which is why a mismatch could show up as "the line doesn't
+// match the image" - the line (arrow) was already right, the image
+// underneath it wasn't.
+//
+// pitchRaw is "raw" because its own zero point is 90 (level), not 0 -
+// streetlevel's own parser computes real pitch as 90-pitchRaw, which this
+// mirrors; roll passes straight through unconverted, matching
+// streetlevel's own roll field.
+func extractStreetViewOrientation(entry []interface{}) (yawDeg, tiltYawDeg, tiltPitchDeg float64, ok bool) {
+	e5, ok := jsonArrIdx(entry, 5)
+	if !ok {
+		return 0, 0, 0, false
+	}
+	e50, ok := jsonArrIdx(e5, 0)
+	if !ok {
+		return 0, 0, 0, false
+	}
+	posWrap, ok := jsonArrIdx(e50, 1)
+	if !ok {
+		return 0, 0, 0, false
+	}
+	orientation, ok := jsonArrIdx(posWrap, 2)
+	if !ok {
+		return 0, 0, 0, false
+	}
+	headingVal, ok := jsonArrIdx(orientation, 0)
+	if !ok {
+		return 0, 0, 0, false
+	}
+	pitchRawVal, ok := jsonArrIdx(orientation, 1)
+	if !ok {
+		return 0, 0, 0, false
+	}
+	rollVal, ok := jsonArrIdx(orientation, 2)
+	if !ok {
+		return 0, 0, 0, false
+	}
+	heading, ok1 := headingVal.(float64)
+	pitchRaw, ok2 := pitchRawVal.(float64)
+	roll, ok3 := rollVal.(float64)
+	if !ok1 || !ok2 || !ok3 {
+		return 0, 0, 0, false
+	}
+	return heading, roll, 90 - pitchRaw, true
 }
 
 // extractStreetViewLinks pulls the walkable-neighbor Links array out of a
@@ -3276,6 +3347,17 @@ func handleStreetViewMetaStub(w http.ResponseWriter, q url.Values) {
 		meta.Data.TileHeight = info.TileHeight
 		meta.Data.Copyright = "(c) Google"
 		meta.Data.ImageDate = info.ImageDate
+		if info.HasOrientation {
+			meta.Projection.PanoYawDeg = info.PanoYawDeg
+			meta.Projection.TiltYawDeg = info.TiltYawDeg
+			meta.Projection.TiltPitchDeg = info.TiltPitchDeg
+			// No separate "best direction to look" value has been found in
+			// the real response - the pano's own capture heading is a
+			// reasonable stand-in (looking the way the capture camera
+			// faced), certainly better than the implicit "due north" a
+			// left-at-zero value would mean.
+			meta.Location.BestViewDirectionDeg = info.PanoYawDeg
+		}
 		for _, link := range info.Links {
 			meta.Links = append(meta.Links, cbkLink{PanoID: link.PanoID, YawDeg: link.YawDeg})
 		}
