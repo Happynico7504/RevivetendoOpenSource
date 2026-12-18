@@ -516,6 +516,39 @@ window.google.maps=window.google.maps||{};
 				t.img.style.top=Math.round(t.ty*TILE_SIZE-layout.top)+'px';
 			}
 		},
+		// The game keeps persistent Street View Map instances alive and
+		// continuously re-centers them even while their own view isn't
+		// the foreground one - confirmed live 2026-12-18 via the real
+		// game script (Main._saveInitialSpot iterates _self._maps
+		// unconditionally) and the diag log (a steady stream of tile
+		// loads while still on the title screen, long before the
+		// interactive map view ever opens). The full tile grid is only
+		// worth its cost for the one Map the player can actually see and
+		// pan/zoom; for everything else - an idle decorative backdrop,
+		// or a Map used purely as a geocoding utility - there should be
+		// no fetched map imagery at all, not even a cheap single image
+		// (explicit instruction 2026-12-18: the title screen specifically
+		// should never show a map).
+		// document.elementFromPoint at the div's own center is a cheap,
+		// reliable "is this actually the topmost visible content here"
+		// check: it returns something outside this._div whenever another
+		// view is drawn on top of it.
+		_isForeground:function(){
+			if(!this._div || !this._div.offsetParent){ return false; }
+			var rect=this._div.getBoundingClientRect();
+			if(rect.width<=0 || rect.height<=0){ return false; }
+			var topEl=document.elementFromPoint(rect.left+rect.width/2, rect.top+rect.height/2);
+			return !!topEl && (topEl===this._div || this._div.contains(topEl));
+		},
+		_clearTiles:function(){
+			if(!this._tiles){ return; }
+			for(var k in this._tiles){
+				var t=this._tiles[k];
+				if(t.img&&t.img.parentNode){ t.img.parentNode.removeChild(t.img); }
+			}
+			this._tiles={};
+			this._tileQueue=[];
+		},
 		_doRefreshBackground:function(){
 			if(!this._div){ return; }
 			// The Map constructor schedules a _refreshBackground
@@ -528,6 +561,10 @@ window.google.maps=window.google.maps||{};
 			// (seen in the diag log every time a map view really opens)
 			// retries this naturally once it is.
 			if(!this._div.offsetWidth || !this._div.offsetHeight){ return; }
+			if(!this._isForeground()){
+				this._clearTiles();
+				return;
+			}
 			if(!this._div.style.position){ this._div.style.position='relative'; }
 			if(!this._tiles){ this._tiles={}; }
 			var layout=this._tileLayout();
