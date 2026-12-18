@@ -591,6 +591,15 @@ window.google.maps=window.google.maps||{};
 				return;
 			}
 			if(!this._div.style.position){ this._div.style.position='relative'; }
+			// The single whole-image background was always sized to
+			// exactly 100% of the div, so it could never spill outside
+			// it. The tile grid's one-tile margin beyond the visible
+			// edge (below) is deliberately larger than the div's own
+			// bounds - without clipping, that overhang paints straight
+			// over whatever UI sits right at the screen's edges (zoom
+			// controls, close/search buttons) - confirmed live
+			// 2026-12-18. The single-image path never needed this.
+			if(!this._div.style.overflow){ this._div.style.overflow='hidden'; }
 			if(!this._tiles){ this._tiles={}; }
 			var layout=this._tileLayout();
 			// One extra ring of tiles beyond the visible edge so a small
