@@ -6355,7 +6355,7 @@ var runtimeCacheClient = redis.NewClient(&redis.Options{
 	// "connection pool timeout" cache-store failures against an instance
 	// that was otherwise idle and fast). Redis itself comfortably handles
 	// far more than this over loopback.
-	PoolSize: 200,
+	PoolSize: 500,
 })
 
 func runtimeCacheGet(ctx context.Context, key string) (string, bool) {
