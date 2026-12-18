@@ -2674,7 +2674,7 @@ input[type=text],select{border:1px solid #d1d5db;border-radius:4px;padding:.4rem
 {{if .Msg}}<div class="msg">{{.Msg}}</div>{{end}}
 <p style="margin-bottom:1.5rem">
   <a href="/rvt/stats/" target="_blank">← Public stats</a> &nbsp;|&nbsp;
-  <a class="dl" href="/rvt/admin/client-cert.p12" download="inkay-admin.p12">⬇ Download client cert</a> &nbsp;|&nbsp;
+  <a class="dl" href="/rvt/admin/client-cert.p12" download="rvt-admin.p12">⬇ Download client cert</a> &nbsp;|&nbsp;
   <a href="/rvt/admin/bans/">🚫 Banned users</a> &nbsp;|&nbsp;
   <a href="/rvt/admin/mk8-whitelist/">🏎️ MK8 whitelist</a> &nbsp;|&nbsp;
   <a href="/rvt/admin/coins/">🪙 Coins</a> &nbsp;|&nbsp;
@@ -3952,7 +3952,7 @@ func adminClientCert(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/x-pkcs12")
-	w.Header().Set("Content-Disposition", `attachment; filename="inkay-admin.p12"`)
+	w.Header().Set("Content-Disposition", `attachment; filename="rvt-admin.p12"`)
 	w.Write(p12)
 }
 
@@ -4056,7 +4056,7 @@ dd{margin:.15rem 0 0;font-size:.85rem;color:#555}
 
 <div class="note">
 <strong>Authentication:</strong> every route here requires the same mTLS client certificate as the HTML admin panel (see <a href="/rvt/admin/client-cert.p12">Download client cert</a> on the admin home page). With curl:
-<pre>curl --cert-type P12 --cert inkay-admin.p12: \
+<pre>curl --cert-type P12 --cert rvt-admin.p12: \
   https://revivetendo-dashboard.nicochristmann.net/rvt/admin/api/v1/ping</pre>
 (trailing colon after the filename = empty PKCS12 password, matching how this cert is issued). If you'd rather use a separate cert/key pair, any client cert signed by this deployment's admin CA works the same way over plain HTTPS to relay-admin directly, without the Apache2 hop.
 </div>
