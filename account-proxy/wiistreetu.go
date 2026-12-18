@@ -477,7 +477,16 @@ window.google.maps=window.google.maps||{};
 			}, delay);
 		},
 		_tileLayout:function(){
-			var w=this._div.offsetWidth||480, h=this._div.offsetHeight||270;
+			// this._div can go away (set to null/removed from the DOM by
+			// ViewManager._clear) while this Map instance is still alive -
+			// confirmed live 2026-12-18: returnToTitle tears the view down,
+			// then Main._restoreResumeData still calls setCenter on the same
+			// stale Map while restoring the initial spot, which used to
+			// dereference a gone div and crash the whole page (TypeError:
+			// 'null' is not an object). w/h just fall back to the same
+			// defaults _doRefreshBackground always used when the div hadn't
+			// been measured yet.
+			var w=(this._div&&this._div.offsetWidth)||480, h=(this._div&&this._div.offsetHeight)||270;
 			var zoom=this._zoom||2;
 			var lat=(this._center&&this._center._lat)||0, lng=(this._center&&this._center._lng)||0;
 			var scale=Math.pow(2,zoom);
@@ -501,6 +510,7 @@ window.google.maps=window.google.maps||{};
 			}
 		},
 		_doRefreshBackground:function(){
+			if(!this._div){ return; }
 			if(!this._div.style.position){ this._div.style.position='relative'; }
 			if(!this._tiles){ this._tiles={}; }
 			var layout=this._tileLayout();
@@ -571,7 +581,7 @@ window.google.maps=window.google.maps||{};
 			// before its turn came up) or reused by a later
 			// _doRefreshBackground pass for a different zoom/mapType -
 			// either way, this queued load is stale, skip it.
-			if(!tile || tile.zoom!==item.zoom || tile.mapType!==item.mapType){
+			if(!tile || tile.zoom!==item.zoom || tile.mapType!==item.mapType || !this._div){
 				this.__tileQueueTimer=setTimeout(function(){ self.__tileQueueTimer=null; self._drainTileQueue(); }, 0);
 				return;
 			}
