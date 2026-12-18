@@ -1265,9 +1265,27 @@ func handleMapsImageStub(w http.ResponseWriter, r *http.Request) {
 
 	cropAttribution := r.URL.Path == "/maps/api/staticmap" && width == tileGridSize && height == tileGridSize
 	query := r.URL.Query()
-	if cropAttribution {
+	needsClone := cropAttribution
+	if mt := query.Get("maptype"); mt == "satellite" || mt == "hybrid" {
+		needsClone = true
+	}
+	if needsClone {
 		query = cloneQuery(query)
+	}
+	if cropAttribution {
 		query.Set("size", fmt.Sprintf("%dx%d", width, height+mapsAttributionBarHeight))
+	}
+	if mt := query.Get("maptype"); mt == "satellite" || mt == "hybrid" {
+		// satellite/hybrid imagery is permanently unavailable for this
+		// account/API key - confirmed 2026-12-18, Google returns a 403 with
+		// "...satellite and hybrid map types are not available for your
+		// account and region" for every such request regardless of the
+		// requested location (seen failing for coordinates on three
+		// different continents), so this is an account-level EEA/DMA
+		// restriction, not a per-request regional check. terrain is the
+		// closest real-imagery substitute Static Maps still serves for this
+		// account. Per explicit instruction 2026-12-18.
+		query.Set("maptype", "terrain")
 	}
 	upstreamURL := "https://maps.googleapis.com" + r.URL.Path + "?" + mapsBridgeQuery(query)
 	if body, contentType, err := bridgeUpstreamCached(upstreamURL); err == nil {
