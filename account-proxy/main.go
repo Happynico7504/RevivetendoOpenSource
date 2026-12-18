@@ -6344,6 +6344,18 @@ func handle3DSBossPolicylist(w http.ResponseWriter, r *http.Request, ownSuffix s
 // nothing were cached" rather than breaking the caller.
 var runtimeCacheClient = redis.NewClient(&redis.Options{
 	Addr: "127.0.0.1:6379",
+	// go-redis' default pool size (10*GOMAXPROCS, 40 on this box) is too
+	// small for this client's actual concurrency: callers like
+	// filterStreetViewSpotsByField fan out up to 8 concurrent Get()s per
+	// array, and several overlapping requests multiply that further. A
+	// pool-exhausted Get() returns an error, which every caller here
+	// treats as a cache miss - so an undersized pool doesn't just add
+	// latency, it makes an already-warm cache look cold and forces
+	// redundant live lookups (confirmed 2026-12-18: hundreds of spurious
+	// "connection pool timeout" cache-store failures against an instance
+	// that was otherwise idle and fast). Redis itself comfortably handles
+	// far more than this over loopback.
+	PoolSize: 200,
 })
 
 func runtimeCacheGet(ctx context.Context, key string) (string, bool) {
