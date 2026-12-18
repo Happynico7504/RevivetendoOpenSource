@@ -504,7 +504,14 @@ window.google.maps=window.google.maps||{};
 			var layout=this._tileLayout();
 			for(var key in this._tiles){
 				var t=this._tiles[key];
-				if(t.zoom!==layout.zoom || t.mapType!==layout.mapType){ continue; }
+				// A freshly-reserved slot (_doRefreshBackground sets
+				// img:null before its queued fetch actually creates the
+				// <img>) has nothing to position yet - confirmed live
+				// 2026-12-18: this ran during the very first
+				// _repositionTiles call right after entering the map
+				// view, while every tile was still just a null
+				// placeholder, and crashed on t.img.style.
+				if(!t.img || t.zoom!==layout.zoom || t.mapType!==layout.mapType){ continue; }
 				t.img.style.left=Math.round(t.tx*TILE_SIZE-layout.left)+'px';
 				t.img.style.top=Math.round(t.ty*TILE_SIZE-layout.top)+'px';
 			}
