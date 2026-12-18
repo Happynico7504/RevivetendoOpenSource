@@ -512,20 +512,33 @@ window.google.maps=window.google.maps||{};
 			var tyMin=Math.floor(layout.top/TILE_SIZE)-margin, tyMax=Math.floor((layout.top+layout.h)/TILE_SIZE)+margin;
 			var needed={};
 			var self=this;
+			// Requested by a Discord user: load outward from the center of
+			// the screen in rings instead of raster order (top-left to
+			// bottom-right) - the tile nearest the player's actual position
+			// (always screen-center, see MapModel's recenter-on-location
+			// logic) shows up first instead of last. The queue itself
+			// (_enqueueTileLoad/_drainTileQueue) is still a plain FIFO, so
+			// this is purely about the ORDER tiles get pushed into it.
+			var centerWx=layout.left+layout.w/2, centerWy=layout.top+layout.h/2;
+			var toLoad=[];
 			for(var tx=txMin; tx<=txMax; tx++){
 				for(var ty=tyMin; ty<=tyMax; ty++){
-					(function(tx,ty){
-						var key=tx+'_'+ty+'_'+layout.zoom+'_'+layout.mapType;
-						needed[key]=true;
-						if(self._tiles[key]){ return; }
-						// Reserve the slot immediately (not once the queued
-						// fetch actually fires) so a second
-						// _doRefreshBackground pass before this tile loads
-						// doesn't enqueue the same tile twice.
-						self._tiles[key]={img:null, tx:tx, ty:ty, zoom:layout.zoom, mapType:layout.mapType};
-						self._enqueueTileLoad(key, tx, ty, layout.zoom, layout.mapType);
-					})(tx,ty);
+					var key=tx+'_'+ty+'_'+layout.zoom+'_'+layout.mapType;
+					needed[key]=true;
+					if(this._tiles[key]){ continue; }
+					var tileMidX=(tx+0.5)*TILE_SIZE, tileMidY=(ty+0.5)*TILE_SIZE;
+					var dx=tileMidX-centerWx, dy=tileMidY-centerWy;
+					toLoad.push({tx:tx, ty:ty, key:key, dist:dx*dx+dy*dy});
+					// Reserve the slot immediately (not once the queued
+					// fetch actually fires) so a second
+					// _doRefreshBackground pass before this tile loads
+					// doesn't enqueue the same tile twice.
+					this._tiles[key]={img:null, tx:tx, ty:ty, zoom:layout.zoom, mapType:layout.mapType};
 				}
+			}
+			toLoad.sort(function(a,b){ return a.dist-b.dist; });
+			for(var i=0;i<toLoad.length;i++){
+				self._enqueueTileLoad(toLoad[i].key, toLoad[i].tx, toLoad[i].ty, layout.zoom, layout.mapType);
 			}
 			for(var k in this._tiles){
 				if(needed[k]){ continue; }
