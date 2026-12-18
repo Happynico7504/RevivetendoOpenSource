@@ -4732,10 +4732,24 @@ func encodeWiiUSysMsgFile(platform string, m wiiuSysMsgRow, resolvedTitleID stri
 	hash := fmt.Sprintf("%x", md5.Sum(encrypted))
 	bossDataStore(&wiiuSysMsgDataCache, hash, encrypted)
 
+	// * DataId must double as the Filename (see handleWiiUSysMsgTasksheet's
+	// * comment: every genuine example, e.g. DataId 56957 -> Filename
+	// * "0000de7d", has Filename = hex(DataId) exactly), so it must fit in
+	// * Filename's 8 hex digits (uint32 range, < 0x100000000 ~ 4.29e9) -
+	// * the previous time.Now().Unix()*1000 formula was ~13 digits, far
+	// * past that range, so %08x on it produced a Filename that was NOT
+	// * hex(DataId) at all once truncated/widened - exactly the mismatch
+	// * from every real example, and a likely cause of the still-unresolved
+	// * Notifications freeze. A fixed offset well above any DataId used
+	// * during early small-id testing (see "must be large" in the git
+	// * history of this line) plus the message's own ever-increasing
+	// * serial id keeps this comfortably inside uint32 range for millions
+	// * of messages while staying stable across restarts and distinct per
+	// * (platform, id).
 	enc := wiiuSysMsgEncoded{
 		hash:   hash,
 		size:   len(encrypted),
-		dataID: m.createdAt.Unix()*1000 + int64(m.id),
+		dataID: 1000000 + int64(m.id),
 	}
 	wiiuSysMsgEncodedCache.Store(key, enc)
 	return enc, nil
@@ -4837,13 +4851,44 @@ func buildWiiUMessageXML(m wiiuSysMsgRow) []byte {
   <OptoutType>NEVER</OptoutType>
   <ForceNotify>false</ForceNotify>
 </Message>
-`, m.id, time.Now().UTC().Format("2006-01-02T15:04:05-0700"), highPriority, m.titleID, xmlEscape(m.subject), xmlEscape(m.body), wiiuWoodLinkSrcTitleID, m.titleID)
+`, m.id, time.Now().UTC().Format("2006-01-02T15:04:05-0700"), highPriority, m.titleID, xmlEscapeMessage(m.subject), xmlEscapeMessage(m.body), wiiuWoodLinkSrcTitleID, m.titleID)
 	return []byte(xmlBody)
 }
 
-func xmlEscape(s string) string {
+// xmlEscapeMessage escapes Subject/Body text the same way every genuine
+// decrypted sysmsg example does: besides the usual &<>'" metacharacters,
+// every non-ASCII character (em dash, curly quote, trademark symbol,
+// bullet, etc.) is a decimal numeric character reference, e.g. U+2019
+// (RIGHT SINGLE QUOTATION MARK) as "&#8217;", never a raw UTF-8 byte
+// sequence - confirmed across multiple real BOSS-seeded messages decrypted
+// with our own boss_keys.bin (e.g. "Don&#8217;t", "amiibo&#8482;",
+// "&#8220;...&#8221;", "&#8226;" bullets). A message typed with a smart
+// quote or em dash (common from pasted text) previously reached the console
+// as raw UTF-8, a byte form Nintendo's own server never produces - a
+// plausible cause of a parse/render hang if nn::boss's text pipeline
+// doesn't expect raw multi-byte UTF-8 there.
+func xmlEscapeMessage(s string) string {
 	var buf bytes.Buffer
-	xml.EscapeText(&buf, []byte(s))
+	for _, r := range s {
+		switch r {
+		case '&':
+			buf.WriteString("&amp;")
+		case '<':
+			buf.WriteString("&lt;")
+		case '>':
+			buf.WriteString("&gt;")
+		case '\'':
+			buf.WriteString("&#39;")
+		case '"':
+			buf.WriteString("&#34;")
+		default:
+			if r < 0x80 {
+				buf.WriteRune(r)
+			} else {
+				fmt.Fprintf(&buf, "&#%d;", r)
+			}
+		}
+	}
 	return buf.String()
 }
 
@@ -4927,23 +4972,21 @@ func handleWiiUSysMsgTasksheet(w http.ResponseWriter, r *http.Request) bool {
 	}
 	msgs = filtered
 
-	// * Filename must be a contiguous sequence (1, 2, 3, ...) with no gaps -
-	// * confirmed live 2026-08-25 that a real Wii U badly malfunctioned
-	// * (required a full SpotPass reset) after receiving a region-filtered
-	// * TaskSheet whose filenames (previously the DB row's own raw serial id)
-	// * had a gap where another region's message had been filtered out
-	// * (00000006, 00000008 - missing 00000007). Renumbering by position in
-	// * the already-filtered, id-ordered list keeps filenames stable across
-	// * the tasksheet-then-specific-file two-step fetch (same query, same
-	// * ORDER BY, so the same position maps to the same message) while never
-	// * producing a gap regardless of which messages a given console's region
-	// * excludes.
-	for i, m := range msgs {
-		filename := fmt.Sprintf("%08x", i+1)
-		if requestedFile != "" && requestedFile != filename {
-			continue
-		}
-
+	// * Previously renumbered Filename by position (1, 2, 3, ...) to dodge a
+	// * 2026-08-25 crash from a raw-DB-id gap after region filtering, but
+	// * that left Filename completely decoupled from DataId - every genuine
+	// * example (e.g. DataId 56957 -> Filename "0000de7d") has Filename =
+	// * hex(DataId) exactly, so a mismatched pair here was itself a
+	// * plausible cause of the still-unresolved Notifications freeze.
+	// * encodeWiiUSysMsgFile's own DataId is now a small, stable,
+	// * ever-increasing value derived from the message's serial id (not a
+	// * raw DB id straight off the row, and not the oversized former
+	// * timestamp-based value either), so deriving Filename from it here
+	// * keeps the two in lockstep without reintroducing the position-based
+	// * gap risk - a message being filtered out for another console's
+	// * region just never appears in that console's list at all, the same
+	// * as every genuine example's own non-contiguous DataId gaps.
+	for _, m := range msgs {
 		// * The genuine 2023 eShop-closure example's inner <Message><TitleId>
 		// * is Home Menu's own self-referential id, matching the outer
 		// * TaskSheet exactly - and that's region-specific (confirmed live
@@ -4963,6 +5006,11 @@ func handleWiiUSysMsgTasksheet(w http.ResponseWriter, r *http.Request) bool {
 		enc, err := encodeWiiUSysMsgFile("wiiu", m, m.titleID)
 		if err != nil {
 			log.Printf("wiiu sysmsg: encode failed for message %d: %v", m.id, err)
+			continue
+		}
+
+		filename := fmt.Sprintf("%08x", enc.dataID)
+		if requestedFile != "" && requestedFile != filename {
 			continue
 		}
 
@@ -5115,15 +5163,10 @@ func handle3DSSysMsgTasksheet(w http.ResponseWriter, r *http.Request) bool {
 	}
 	msgs = filtered
 
-	// * See handleWiiUSysMsgTasksheet's comment - filenames must be a
-	// * contiguous sequence with no gaps, renumbered by position in the
-	// * already-filtered list rather than the DB row's own raw id.
-	for i, m := range msgs {
-		filename := fmt.Sprintf("%08x", i+1)
-		if requestedFile != "" && requestedFile != filename {
-			continue
-		}
-
+	// * See handleWiiUSysMsgTasksheet's comment - Filename must be hex(DataId)
+	// * exactly, derived from encodeWiiUSysMsgFile's own stable DataId, not a
+	// * separately renumbered position.
+	for _, m := range msgs {
 		// * See handleWiiUSysMsgTasksheet's comment - correct a message still
 		// * at the generic placeholder default to the actual requesting
 		// * console's own real self-id, without touching a deliberately
@@ -5135,6 +5178,11 @@ func handle3DSSysMsgTasksheet(w http.ResponseWriter, r *http.Request) bool {
 		enc, err := encodeWiiUSysMsgFile("3ds", m, m.titleID)
 		if err != nil {
 			log.Printf("3ds sysmsg: encode failed for message %d: %v", m.id, err)
+			continue
+		}
+
+		filename := fmt.Sprintf("%08x", enc.dataID)
+		if requestedFile != "" && requestedFile != filename {
 			continue
 		}
 
