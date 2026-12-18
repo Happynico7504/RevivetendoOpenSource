@@ -1058,13 +1058,17 @@ func bridgeUpstream(url string) ([]byte, string, error) {
 // player revisits are already cached forever, so this limiter is only ever
 // in play for genuinely new/uncached tiles), so every caller - regardless of
 // which player or endpoint - shares one real, bounded request rate instead
-// of hoping its own pacing is enough. 10/s rather than the original
-// conservative 3/s per explicit instruction 2026-12-18, now that the client
-// side is intentionally left uncapped (see _drainTileQueue's doc comment)
-// and tryAcquire (not a blocking wait, see bridgeUpstreamWithHeaders) means
-// a burst beyond this rate degrades to a quick, retried error tile rather
-// than a stuck response either way.
-var mapsAPIRateLimiter = newRateLimiter(10, 1*time.Second)
+// of hoping its own pacing is enough. Raised from the original conservative
+// 3/s to 10/s, then to 100/s (both per explicit instruction, 2026-12-18) -
+// the latter after confirming live that 10/s still produced the occasional
+// immediate error tile in ordinary play, not just rare hard bursts. The
+// client side is intentionally left uncapped (see _drainTileQueue's doc
+// comment) and tryAcquire (not a blocking wait, see
+// bridgeUpstreamWithHeaders) means a burst beyond this rate degrades to a
+// quick, retried error tile rather than a stuck response either way, so
+// raising this is a quota-exhaustion risk to watch for in
+// account-proxy.log (grep "upstream status 403"), not a correctness one.
+var mapsAPIRateLimiter = newRateLimiter(100, 1*time.Second)
 
 type rateLimiter struct {
 	tokens chan struct{}
