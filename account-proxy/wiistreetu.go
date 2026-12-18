@@ -517,63 +517,25 @@ window.google.maps=window.google.maps||{};
 			}
 		},
 		// The game keeps persistent Street View Map instances alive and
-		// continuously re-centers them even while their own view isn't
-		// the foreground one - confirmed live 2026-12-18 via the real
-		// game script (Main._saveInitialSpot iterates _self._maps
-		// unconditionally) and the diag log (a steady stream of tile
-		// loads while still on the title screen, long before the
-		// interactive map view ever opens). The full tile grid is only
-		// worth its cost for the one Map the player can actually see and
-		// pan/zoom; for everything else - an idle decorative backdrop,
-		// or a Map used purely as a geocoding utility - there should be
-		// no fetched map imagery at all, not even a cheap single image
-		// (explicit instruction 2026-12-18: the title screen specifically
-		// should never show a map).
-		// A first attempt checked whether document.elementFromPoint at the
-		// div's exact center was this._div itself - broke the real,
-		// actually-foreground map view too (confirmed live 2026-12-18 via
-		// the real client HTML: map-gp.html deliberately overlays its own
-		// #icon-map-center-container - a sibling of the map div, not a
-		// child - dead center over the map, so the center pixel is never
-		// the map div even when the map view genuinely is what's shown).
-		// Every screen in this game is its own container with an id
-		// ending "-view" (confirmed against the full list in index-gp.html:
-		// title-view, map-view, sv-view, ...), so instead of requiring the
-		// exact hit element to be this._div, sample several points and
-		// check whether whichever one of THEM resolves to the SAME owning
-		// -view container - tolerating the map's own buttons/icons
-		// overlaid on itself, while still correctly detecting a
-		// completely different view (title-view) drawn on top instead.
-		_viewRootFor:function(el){
-			while(el && el.nodeType===1){
-				if(el.id && /-view$/.test(el.id)){ return el; }
-				el=el.parentNode;
-			}
-			return null;
-		},
-		_isForeground:function(){
-			if(!this._div || !this._div.offsetParent){ return false; }
-			var rect=this._div.getBoundingClientRect();
-			if(rect.width<=0 || rect.height<=0){ return false; }
-			var myRoot=this._viewRootFor(this._div);
-			if(!myRoot){ return true; }
-			var points=[[0.5,0.5],[0.1,0.1],[0.9,0.1],[0.1,0.9],[0.9,0.9]];
-			for(var i=0;i<points.length;i++){
-				var x=rect.left+rect.width*points[i][0], y=rect.top+rect.height*points[i][1];
-				var topEl=document.elementFromPoint(x,y);
-				if(topEl && this._viewRootFor(topEl)===myRoot){ return true; }
-			}
-			return false;
-		},
-		_clearTiles:function(){
-			if(!this._tiles){ return; }
-			for(var k in this._tiles){
-				var t=this._tiles[k];
-				if(t.img&&t.img.parentNode){ t.img.parentNode.removeChild(t.img); }
-			}
-			this._tiles={};
-			this._tileQueue=[];
-		},
+		// continuously re-centers them even while off-screen (confirmed
+		// live 2026-12-18 via the real game script -
+		// Main._saveInitialSpot iterates _self._maps unconditionally) -
+		// this is normal, by-design prerendering, not a bug. The title
+		// screen's own "map visible behind the UI" symptom was this
+		// off-screen Map's tiles overflowing past its own (off-screen)
+		// div bounds and spilling back into the visible viewport, not
+		// the Map itself being wrongly shown - overflow:hidden below
+		// (added for a different, related report: tiles painting over
+		// in-view UI buttons) already clips that overhang to the div's
+		// own bounds, off-screen or not, which independently fixes this
+		// too. An earlier attempt at detecting "is this view actually
+		// foreground" via document.elementFromPoint also broke the real,
+		// actually-foreground GamePad map (TV and GamePad are two
+		// separate Document objects here - confirmed via
+		// gm.Main=function(tvDoc,gpDoc,...) - so the bare global
+		// document object was always the wrong one for whichever screen
+		// wasn't currently "the main" document), so that whole check is
+		// removed rather than patched further.
 		_doRefreshBackground:function(){
 			if(!this._div){ return; }
 			// The Map constructor schedules a _refreshBackground
@@ -586,10 +548,6 @@ window.google.maps=window.google.maps||{};
 			// (seen in the diag log every time a map view really opens)
 			// retries this naturally once it is.
 			if(!this._div.offsetWidth || !this._div.offsetHeight){ return; }
-			if(!this._isForeground()){
-				this._clearTiles();
-				return;
-			}
 			if(!this._div.style.position){ this._div.style.position='relative'; }
 			// The single whole-image background was always sized to
 			// exactly 100% of the div, so it could never spill outside
