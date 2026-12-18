@@ -511,30 +511,80 @@ window.google.maps=window.google.maps||{};
 			var txMin=Math.floor(layout.left/TILE_SIZE)-margin, txMax=Math.floor((layout.left+layout.w)/TILE_SIZE)+margin;
 			var tyMin=Math.floor(layout.top/TILE_SIZE)-margin, tyMax=Math.floor((layout.top+layout.h)/TILE_SIZE)+margin;
 			var needed={};
+			var self=this;
 			for(var tx=txMin; tx<=txMax; tx++){
 				for(var ty=tyMin; ty<=tyMax; ty++){
-					var key=tx+'_'+ty+'_'+layout.zoom+'_'+layout.mapType;
-					needed[key]=true;
-					if(this._tiles[key]){ continue; }
-					var centerLng=xToLng((tx+0.5)*TILE_SIZE, layout.zoom);
-					var centerLat=yToLat((ty+0.5)*TILE_SIZE, layout.zoom);
-					var img=document.createElement('img');
-					img.style.position='absolute';
-					img.style.width=TILE_SIZE+'px'; img.style.height=TILE_SIZE+'px';
-					img.style.zIndex='0';
-					img.src='https://maps.googleapis.com/maps/api/staticmap?size='+TILE_SIZE+'x'+TILE_SIZE+'&zoom='+layout.zoom+
-						'&center='+encodeURIComponent(centerLat+','+centerLng)+'&maptype='+encodeURIComponent(layout.mapType)+'&format=png8&sensor=false';
-					this._div.appendChild(img);
-					this._tiles[key]={img:img, tx:tx, ty:ty, zoom:layout.zoom, mapType:layout.mapType};
+					(function(tx,ty){
+						var key=tx+'_'+ty+'_'+layout.zoom+'_'+layout.mapType;
+						needed[key]=true;
+						if(self._tiles[key]){ return; }
+						// Reserve the slot immediately (not once the queued
+						// fetch actually fires) so a second
+						// _doRefreshBackground pass before this tile loads
+						// doesn't enqueue the same tile twice.
+						self._tiles[key]={img:null, tx:tx, ty:ty, zoom:layout.zoom, mapType:layout.mapType};
+						self._enqueueTileLoad(key, tx, ty, layout.zoom, layout.mapType);
+					})(tx,ty);
 				}
 			}
 			for(var k in this._tiles){
 				if(needed[k]){ continue; }
 				var old=this._tiles[k];
-				if(old.img.parentNode){ old.img.parentNode.removeChild(old.img); }
+				if(old.img&&old.img.parentNode){ old.img.parentNode.removeChild(old.img); }
 				delete this._tiles[k];
 			}
 			this._repositionTiles();
+		},
+		// Loading every newly-needed tile the instant it's known (e.g. ~15-20
+		// at once right after a zoom change) fired that many simultaneous
+		// Static Maps requests - confirmed live 2026-12-18 via
+		// account-proxy.log: a burst of HTTP 403s right at that moment,
+		// Google's per-second quota on this key, which then made even
+		// OTHER screens' maps.googleapis.com calls get denied too since
+		// it's a per-key not per-endpoint limit. Queue new tile loads and
+		// drain the queue slowly instead of firing them all at once.
+		_enqueueTileLoad:function(key, tx, ty, zoom, mapType){
+			if(!this._tileQueue){ this._tileQueue=[]; }
+			this._tileQueue.push({key:key, tx:tx, ty:ty, zoom:zoom, mapType:mapType});
+			this._drainTileQueue();
+		},
+		_drainTileQueue:function(){
+			var self=this;
+			if(this.__tileQueueTimer){ return; }
+			if(!this._tileQueue||this._tileQueue.length===0){ return; }
+			var item=this._tileQueue.shift();
+			var tile=this._tiles[item.key];
+			// The slot may have been removed (tile fell out of view again
+			// before its turn came up) or reused by a later
+			// _doRefreshBackground pass for a different zoom/mapType -
+			// either way, this queued load is stale, skip it.
+			if(!tile || tile.zoom!==item.zoom || tile.mapType!==item.mapType){
+				this.__tileQueueTimer=setTimeout(function(){ self.__tileQueueTimer=null; self._drainTileQueue(); }, 0);
+				return;
+			}
+			var img=document.createElement('img');
+			img.style.position='absolute';
+			img.style.width=TILE_SIZE+'px'; img.style.height=TILE_SIZE+'px';
+			img.style.zIndex='0';
+			img.onerror=function(){
+				// Don't leave a stuck error tile forever - drop the slot so
+				// the next _doRefreshBackground pass (still throttled to
+				// ~150ms, plus this queue's own spacing) sees it as needed
+				// again and retries instead of permanently caching the
+				// failure.
+				if(self._tiles[item.key]===tile){
+					if(img.parentNode){ img.parentNode.removeChild(img); }
+					delete self._tiles[item.key];
+				}
+			};
+			var centerLng=xToLng((item.tx+0.5)*TILE_SIZE, item.zoom);
+			var centerLat=yToLat((item.ty+0.5)*TILE_SIZE, item.zoom);
+			img.src='https://maps.googleapis.com/maps/api/staticmap?size='+TILE_SIZE+'x'+TILE_SIZE+'&zoom='+item.zoom+
+				'&center='+encodeURIComponent(centerLat+','+centerLng)+'&maptype='+encodeURIComponent(item.mapType)+'&format=png8&sensor=false';
+			this._div.appendChild(img);
+			tile.img=img;
+			this._repositionTiles();
+			this.__tileQueueTimer=setTimeout(function(){ self.__tileQueueTimer=null; self._drainTileQueue(); }, 120);
 		}
 	}, function(div, options){
 		this._div=div;
