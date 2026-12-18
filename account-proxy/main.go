@@ -4645,6 +4645,16 @@ var wiiuSysMsgTasks = map[string]bool{
 
 var wiiuSysMsgDataCache sync.Map
 
+// missedCallsHashToPID maps a missedCallsSysMsgRow's own content hash to the
+// player it's for, so handleWiiUSysMsgData can clear that player's
+// missed_calls only once the console actually fetches the real file bytes -
+// not merely lists it in the tasksheet, the same real-fetch-vs-just-listed
+// distinction pendingSwapdoodleNote's own doc comment already establishes
+// elsewhere in this file for exactly this reason (a premature "mark
+// delivered" on the list step alone previously made a later real fetch look
+// like nothing was ever new).
+var missedCallsHashToPID sync.Map
+
 // wiiuSysMsgEncodedCache memoizes the per-poll-invariant encode result
 // (hash/size/DataId) for a given (message id, resolved inner-TitleId) pair -
 // see encodeWiiUSysMsgFile's doc comment for why this must never be
@@ -4659,6 +4669,11 @@ type wiiuSysMsgRow struct {
 	highPriority bool
 	region       string
 	createdAt    time.Time
+	// personalPID is set only for a synthetic per-player row (e.g.
+	// missedCallsSysMsgRow); 0 for every broadcast admin message. Lets
+	// handleWiiUSysMsgTasksheet record which hash belongs to which player
+	// without inferring it from the id's range.
+	personalPID int64
 }
 
 func activeWiiUSysMsgs() []wiiuSysMsgRow {
@@ -4915,6 +4930,104 @@ func isWiiUBossUserAgent(r *http.Request) bool {
 	return strings.HasPrefix(r.Header.Get("User-Agent"), "PBOSU-")
 }
 
+// missedWiiUChatCall summarizes one caller's missed Wii U Chat calls to some
+// target PID.
+type missedWiiUChatCall struct {
+	callerPID int64
+	count     int
+	lastAt    time.Time
+}
+
+// missedWiiUChatCalls queries wiiu-chat-secure's own missed_calls table
+// (same Postgres database, PN_WUC_POSTGRES_URI) grouped by caller, plus the
+// most recent call's own timestamp across every caller.
+func missedWiiUChatCalls(pid int64) ([]missedWiiUChatCall, time.Time) {
+	rows, err := db.Query(`SELECT caller_pid, COUNT(*), MAX(called_at) FROM missed_calls WHERE target_pid = $1 GROUP BY caller_pid ORDER BY MAX(called_at) DESC`, pid)
+	if err != nil {
+		log.Printf("missed calls sysmsg: query failed: %v", err)
+		return nil, time.Time{}
+	}
+	defer rows.Close()
+	var out []missedWiiUChatCall
+	var maxAt time.Time
+	for rows.Next() {
+		var c missedWiiUChatCall
+		if err := rows.Scan(&c.callerPID, &c.count, &c.lastAt); err != nil {
+			continue
+		}
+		out = append(out, c)
+		if c.lastAt.After(maxAt) {
+			maxAt = c.lastAt
+		}
+	}
+	return out, maxAt
+}
+
+// wiiUChatCallerName resolves a caller's display name the same way
+// loadBadgeArcadeCreatorSet does for creator sets.
+func wiiUChatCallerName(pid int64) string {
+	var name string
+	db.QueryRow(`SELECT COALESCE(NULLIF((SELECT mii_name FROM mii_names WHERE pid = $1), ''),
+		NULLIF((SELECT pnid FROM pnid_cache WHERE pid = $1), ''), 'Someone')`, pid).Scan(&name)
+	if name == "" {
+		return "Someone"
+	}
+	return name
+}
+
+// missedCallsSysMsgIDBase keeps this synthetic row's id (and so
+// encodeWiiUSysMsgFile's DataId, 1000000+id) in a range that can never
+// collide with wiiu_system_messages' own small SERIAL ids, while staying
+// comfortably under the uint32/8-hex-digit Filename ceiling.
+const missedCallsSysMsgIDBase = 2_000_000_000
+
+// missedCallsSysMsgRow builds a synthetic, per-player wiiuSysMsgRow
+// summarizing calls to pid missed via Wii U Chat, or false if there are
+// none right now.
+//
+// Keyed by (pid, the latest missed call's own called_at) rather than a
+// separately tracked "last delivered" cursor: this id - and so
+// encodeWiiUSysMsgFile's DataId/Filename derived from it - stays stable as
+// long as this player's missed-call set hasn't changed (no new call, none
+// cleared via wiiu-chat-secure's own GetMissedCalls flow), and only changes
+// when it actually has. That matches the exact "stable while unchanged,
+// changes only when genuinely new" property encodeWiiUSysMsgFile's own
+// DataId comment and n3dsNewsSerial both document needing - get it wrong
+// and a console either re-shows an unchanged notification forever (the
+// serial/DataId bugs fixed above) or never notices a real new one.
+func missedCallsSysMsgRow(pid int64) (wiiuSysMsgRow, bool) {
+	calls, maxAt := missedWiiUChatCalls(pid)
+	if len(calls) == 0 {
+		return wiiuSysMsgRow{}, false
+	}
+	var names []string
+	total := 0
+	for _, c := range calls {
+		name := wiiUChatCallerName(c.callerPID)
+		if c.count > 1 {
+			name = fmt.Sprintf("%s (x%d)", name, c.count)
+		}
+		names = append(names, name)
+		total += c.count
+	}
+	plural := "call"
+	if total != 1 {
+		plural = "calls"
+	}
+
+	h := sha256.Sum256([]byte(fmt.Sprintf("missedcalls|%d|%d", pid, maxAt.Unix())))
+	id := missedCallsSysMsgIDBase + int(binary.BigEndian.Uint32(h[:4])%1_000_000_000)
+
+	return wiiuSysMsgRow{
+		id:          id,
+		subject:     "Missed Wii U Chat calls",
+		body:        fmt.Sprintf("You missed %d %s on Wii U Chat:\n%s", total, plural, strings.Join(names, "\n")),
+		titleID:     "000500101004d100",
+		createdAt:   maxAt,
+		personalPID: pid,
+	}, true
+}
+
 // handleWiiUSysMsgTasksheet serves real-format TaskSheets for sysmsg1/sysmsg2
 // backed by relay-admin's wiiu_system_messages table. Handles both the
 // task-level request (lists every active message) and the file-level request
@@ -4972,6 +5085,17 @@ func handleWiiUSysMsgTasksheet(w http.ResponseWriter, r *http.Request) bool {
 	}
 	msgs = filtered
 
+	// * Personalized per-player row, not region-filtered (region filtering
+	// * above is purely for the broadcast admin messages) - appended once
+	// * the real per-request PID is known, so it rides through the exact
+	// * same encode/cache/Filename/DataId pipeline as every broadcast
+	// * message below rather than a separate one.
+	if pid, ok := pidFromWiiUBossUserAgent(r); ok {
+		if mc, ok := missedCallsSysMsgRow(pid); ok {
+			msgs = append(msgs, mc)
+		}
+	}
+
 	// * Previously renumbered Filename by position (1, 2, 3, ...) to dodge a
 	// * 2026-08-25 crash from a raw-DB-id gap after region filtering, but
 	// * that left Filename completely decoupled from DataId - every genuine
@@ -5007,6 +5131,9 @@ func handleWiiUSysMsgTasksheet(w http.ResponseWriter, r *http.Request) bool {
 		if err != nil {
 			log.Printf("wiiu sysmsg: encode failed for message %d: %v", m.id, err)
 			continue
+		}
+		if m.personalPID != 0 {
+			missedCallsHashToPID.Store(enc.hash, m.personalPID)
 		}
 
 		filename := fmt.Sprintf("%08x", enc.dataID)
@@ -5067,6 +5194,21 @@ func handleWiiUSysMsgData(w http.ResponseWriter, r *http.Request) bool {
 	w.Header().Set("Connection", "close")
 	w.WriteHeader(http.StatusOK)
 	w.Write(encrypted)
+
+	// Only now, on the actual file fetch - not the tasksheet listing step
+	// above, which a console can repeat without ever following up (see
+	// missedCallsHashToPID's doc comment) - clear this player's missed
+	// calls, so the next poll's query naturally comes back empty and stops
+	// serving this notification, without a separate "already delivered"
+	// cursor to keep in sync.
+	if pid, ok := missedCallsHashToPID.Load(hash); ok {
+		if _, err := db.Exec(`DELETE FROM missed_calls WHERE target_pid = $1`, pid); err != nil {
+			log.Printf("missed calls sysmsg: clear failed for PID=%d: %v", pid, err)
+		} else {
+			log.Printf("missed calls sysmsg: cleared missed_calls for PID=%d after real fetch", pid)
+			missedCallsHashToPID.Delete(hash)
+		}
+	}
 	return true
 }
 
@@ -5680,6 +5822,39 @@ func pidFromBossUserAgent(r *http.Request) (int64, bool) {
 		return 0, false
 	}
 	pid, err := strconv.ParseInt(rest[dash+1:], 16, 64)
+	if err != nil {
+		return 0, false
+	}
+	return pid, true
+}
+
+// pidFromWiiUBossUserAgent is pidFromBossUserAgent's Wii U equivalent - a
+// different (three-segment) UA shape: "PBOSU-<ver>/<devicehex>-<pidhex>-
+// <something>/<firmware>", PID in the middle segment. Confirmed live
+// 2026-12-18 against two different known real PIDs/consoles: PID
+// 1435853600 (hex 55956320) matched the middle segment of
+// "PBOSU-4.0/4517c925-55956320-8b9de6eb732b83a8/5.5.5E" from that console's
+// own IP, and PID 1308162716 (hex 4df8fa9c) matched
+// "PBOSU-4.0/44cc68f3-4df8fa9c-51eb08fa49a249f1/5.5.6U" from a second,
+// separately identified console - the same device's other requests
+// sometimes carry a different PID in that slot (a second local/network
+// account on the same physical Wii U), confirming this is the requesting
+// account's PID, not a fixed per-console value.
+func pidFromWiiUBossUserAgent(r *http.Request) (int64, bool) {
+	ua := r.Header.Get("User-Agent")
+	slash := strings.Index(ua, "/")
+	if slash < 0 {
+		return 0, false
+	}
+	rest := ua[slash+1:]
+	if nextSlash := strings.Index(rest, "/"); nextSlash >= 0 {
+		rest = rest[:nextSlash]
+	}
+	segs := strings.Split(rest, "-")
+	if len(segs) != 3 {
+		return 0, false
+	}
+	pid, err := strconv.ParseInt(segs[1], 16, 64)
 	if err != nil {
 		return 0, false
 	}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"net/http"
 	"testing"
 	"time"
 
@@ -117,5 +118,29 @@ func TestN3dsNewsSerialStable(t *testing.T) {
 	_, serial3 := n3dsNewsSerial(news2)
 	if serial3 == serial1 {
 		t.Fatalf("serial did not change when content changed")
+	}
+}
+
+// TestPidFromWiiUBossUserAgent checks the Wii U PID-in-UA parser against
+// two real captured UAs (see pidFromWiiUBossUserAgent's doc comment for
+// where these came from): confirming this before using it to decide who
+// receives personalized content matters more than usual.
+func TestPidFromWiiUBossUserAgent(t *testing.T) {
+	cases := []struct {
+		ua      string
+		wantPID int64
+		wantOK  bool
+	}{
+		{"PBOSU-4.0/4517c925-55956320-8b9de6eb732b83a8/5.5.5E", 1435853600, true},
+		{"PBOSU-4.0/44cc68f3-4df8fa9c-51eb08fa49a249f1/5.5.6U", 1308162716, true},
+		{"PBOS-8.0/0000000002d74330-0000005b426dcb78/11.17.0-50E/62452/0", 0, false}, // 3DS shape, not Wii U's
+		{"not a boss UA at all", 0, false},
+	}
+	for _, c := range cases {
+		req := &http.Request{Header: http.Header{"User-Agent": []string{c.ua}}}
+		pid, ok := pidFromWiiUBossUserAgent(req)
+		if ok != c.wantOK || (ok && pid != c.wantPID) {
+			t.Errorf("pidFromWiiUBossUserAgent(%q) = (%d, %v), want (%d, %v)", c.ua, pid, ok, c.wantPID, c.wantOK)
+		}
 	}
 }
