@@ -1332,7 +1332,7 @@ async def leavevc(interaction: discord.Interaction):
 # ──────────────────────────────────────────────
 # AI radio — /revivetendo_radio
 #
-# A model ("Rosaradia" - was a local Qwen model via Ollama, now Haiku 4.5)
+# A model ("Rosaradia" - was a local Qwen model via Ollama, now Haiku 5.5)
 # hosts a radio station: each cycle it picks
 # one of three things to do - look something up on the web first, queue a
 # song from YouTube (via yt-dlp), or grab the mic itself (through the same
@@ -1355,7 +1355,7 @@ AI_GATEWAY_URL = os.environ.get("AI_GATEWAY_URL", "http://127.0.0.1:11500")  # a
 # thinking entirely (fastest, least reliable) or "medium"/"high" for more
 # deliberate (slower) picks. Ignored harmlessly by non-thinking models.
 RADIO_MODEL = os.environ.get("REVIVETENDO_RADIO_MODEL", "qwen3:1.7b")
-RADIO_FOREGROUND_MODEL = os.environ.get("REVIVETENDO_RADIO_FOREGROUND_MODEL", "remote:anthropic:claude-haiku-4-5-20251001")  # live/interactive requests - via the ai-backend gateway's remote routing
+RADIO_FOREGROUND_MODEL = os.environ.get("REVIVETENDO_RADIO_FOREGROUND_MODEL", "remote:anthropic:claude-haiku-5-5")  # live/interactive requests - via the ai-backend gateway's remote routing
 RADIO_BACKGROUND_MODEL = os.environ.get("REVIVETENDO_RADIO_BACKGROUND_MODEL", RADIO_FOREGROUND_MODEL)  # same remote Haiku by default - the local small model was still too slow
 RADIO_THINK = os.environ.get("REVIVETENDO_RADIO_THINK", "low")
 _RADIO_BACKGROUND_TIMEOUT = 900.0  # planner/interjection-check calls aren't blocking anyone's wait, so they get more slack
