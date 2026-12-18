@@ -48,6 +48,70 @@ import (
 // wiistreetu-server/recovered/.
 const wiiStreetUStaticDir = "/nico-pretendo-bridge/wiistreetu-server/static"
 
+// offlineStreetViewDir holds panoid/zoom/x/y.jpg tiles for panoramas Google
+// no longer serves at all (confirmed 2026-12-18: a live metadata lookup for
+// CWskcsTEZBNXaD8gG-zATA, the Great Barrier Reef recommend spot, doesn't
+// just fail - it never responds, hanging well past bridgeHTTPClient's 6s
+// timeout for reasons not fully understood, serving neither real content
+// nor a prompt error tile). See offlineStreetViewPanos's doc comment.
+const offlineStreetViewDir = "/nico-pretendo-bridge/wiistreetu-server/recovered/offline-streetview"
+
+// offlineStreetViewPanos is a small, curated set of panoramas known ahead of
+// time to have no live Google coverage at all - resolveStreetViewLegacyPanoInfo
+// and nativeStreetViewTileOrSupertile check this FIRST and skip the live
+// network attempt entirely for a listed panoid, both to avoid the hang
+// above and because a live retry would never succeed anyway. Imagery
+// pulled from the WiiStreetU-Revival project's offline-reef bundle
+// (https://github.com/Clone-34242342/WiiStreetU-Revival), with permission
+// from the repo owner to pull and store locally - see
+// offlineStreetViewDir/ATTRIBUTION.md for the original imagery credit.
+var offlineStreetViewPanos = map[string]*streetViewLegacyPanoInfo{
+	"CWskcsTEZBNXaD8gG-zATA": {
+		PanoID:         "CWskcsTEZBNXaD8gG-zATA",
+		ZoomLevels:     4,
+		ImageWidth:     4096,
+		ImageHeight:    2048,
+		TileWidth:      512,
+		TileHeight:     512,
+		Zoom0Width:     512,
+		Zoom0Height:    256,
+		Lat:            -23.442896,
+		Lng:            151.906584,
+		ImageDate:      "2012-05",
+		PanoYawDeg:     282,
+		TiltYawDeg:     0,
+		TiltPitchDeg:   0,
+		HasOrientation: true,
+		Copyright:      "(c) Underwater Earth / XL Catlin Seaview Survey / Christophe Bailhache",
+	},
+}
+
+// offlineStreetViewTile reads a cached tile straight off disk for a panoid
+// listed in offlineStreetViewPanos - panoID is only ever a map key already
+// validated against that fixed set by the caller, never attacker-controlled
+// path input.
+func offlineStreetViewTile(panoID string, zoom, x, y int) ([]byte, bool) {
+	path := fmt.Sprintf("%s/%s/%d/%d/%d.jpg", offlineStreetViewDir, panoID, zoom, x, y)
+	body, err := os.ReadFile(path)
+	if err != nil {
+		return nil, false
+	}
+	return body, true
+}
+
+// offlineStreetViewPreview is offlineStreetViewTile's counterpart for a cbk
+// output=thumbnail request - a flat 2D preview icon, not a sphere tile, so
+// it reads preview.jpg (the WiiStreetU-Revival bundle's own flat preview
+// image for this scene) instead of the zoom/x/y tile grid.
+func offlineStreetViewPreview(panoID string) ([]byte, bool) {
+	path := fmt.Sprintf("%s/%s/preview.jpg", offlineStreetViewDir, panoID)
+	body, err := os.ReadFile(path)
+	if err != nil {
+		return nil, false
+	}
+	return body, true
+}
+
 // handleWiiStreetU answers every request to whx.cdn.nintendo.net (redirected to
 // us via DNS the same way discovery.olv.nintendo.net/api.olv.nintendo.net are -
 // see is3DSSensitiveHost's doc comment on that general pattern). Minimal base:
@@ -2119,6 +2183,15 @@ func reconstructStreetViewTile(w http.ResponseWriter, r *http.Request, q url.Val
 		return
 	}
 
+	if _, ok := offlineStreetViewPanos[q.Get("panoid")]; ok {
+		if body, ok := offlineStreetViewPreview(q.Get("panoid")); ok {
+			log.Printf("cbk2.google.com reconstruct: thumbnail from %s -> offline preview image", realIP(r))
+			w.Header().Set("Content-Type", "image/jpeg")
+			w.Write(body)
+			return
+		}
+	}
+
 	upstreamURL := streetViewThumbnailURL(q, width, height)
 	if upstreamURL == "" {
 		log.Printf("cbk2.google.com reconstruct: thumbnail from %s -> no location in request, serving error tile %dx%d", realIP(r), width, height)
@@ -2670,6 +2743,11 @@ type streetViewLegacyPanoInfo struct {
 	// failed, same "don't fabricate a value" convention as ImageDate.
 	PanoYawDeg, TiltYawDeg, TiltPitchDeg float64
 	HasOrientation                      bool
+
+	// Copyright overrides handleStreetViewMetaStub's default "(c) Google"
+	// attribution - only set for an offlineStreetViewPanos entry, since that
+	// imagery isn't Google's own. Left "" for every live-resolved pano.
+	Copyright string
 }
 
 // streetViewLegacyLink mirrors the {panoId, yawDeg, scene} shape the real
@@ -3101,6 +3179,9 @@ func parseHWPair(v interface{}) (h, w int, ok bool) {
 // lat/lng (a fresh location load).
 func resolveStreetViewLegacyPanoInfo(q url.Values) (*streetViewLegacyPanoInfo, error) {
 	if panoID := q.Get("panoid"); panoID != "" {
+		if info, ok := offlineStreetViewPanos[panoID]; ok {
+			return info, nil
+		}
 		body, err := streetViewLegacyMetadataLookupByID(panoID)
 		if err != nil {
 			return nil, err
@@ -3187,10 +3268,14 @@ func nativeStreetViewTileOrSupertile(q url.Values, width, height int) ([]byte, s
 		// returned JPEG out to a full TileWidth x TileHeight square with
 		// black - see streetViewLegacyPanoInfo's doc comment) and resize that
 		// to the requested dimensions.
-		body, _, err := fetchNativeStreetViewTile(info.PanoID, 0, 0, 0)
-		if err != nil {
-			log.Printf("native streetview: supertile fetch failed: %v", err)
-			return nil, "", false
+		body, ok := offlineStreetViewTile(info.PanoID, 0, 0, 0)
+		if !ok {
+			var err error
+			body, _, err = fetchNativeStreetViewTile(info.PanoID, 0, 0, 0)
+			if err != nil {
+				log.Printf("native streetview: supertile fetch failed: %v", err)
+				return nil, "", false
+			}
 		}
 		resized, err := cropAndResizeJPEGBytes(body, info.Zoom0Width, info.Zoom0Height, width, height)
 		if err != nil {
@@ -3206,6 +3291,9 @@ func nativeStreetViewTileOrSupertile(q url.Values, width, height int) ([]byte, s
 	if zerr != nil || zoom < 0 || zoom >= info.ZoomLevels {
 		log.Printf("native streetview: zoom %q out of range (pano %s has %d levels)", q.Get("zoom"), info.PanoID, info.ZoomLevels)
 		return nil, "", false
+	}
+	if body, ok := offlineStreetViewTile(info.PanoID, zoom, x, y); ok {
+		return body, "image/jpeg", true
 	}
 	body, contentType, err := fetchNativeStreetViewTile(info.PanoID, zoom, x, y)
 	if err != nil {
@@ -3444,6 +3532,9 @@ func handleStreetViewMetaStub(w http.ResponseWriter, q url.Values) {
 		meta.Data.TileWidth = info.TileWidth
 		meta.Data.TileHeight = info.TileHeight
 		meta.Data.Copyright = "(c) Google"
+		if info.Copyright != "" {
+			meta.Data.Copyright = info.Copyright
+		}
 		meta.Data.ImageDate = info.ImageDate
 		if info.HasOrientation {
 			meta.Projection.PanoYawDeg = info.PanoYawDeg
