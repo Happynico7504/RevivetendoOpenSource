@@ -265,6 +265,17 @@ func filterStreetViewSpotsByField(raw json.RawMessage, panoIDField string) (json
 // refresh cadence.
 const streetViewPanoIDValidTTL = 28 * 24 * time.Hour
 
+// streetViewLookupSem bounds the number of concurrent live Google lookups
+// across ALL callers process-wide (filterStreetViewSpotsByField and
+// filterValidStreetViewLinks each only bound themselves to 8 per call, but
+// several overlapping requests - e.g. multiple players hitting data.json
+// right after a deploy, when every panoid is a cold-cache miss - can still
+// stack those up into far more simultaneous outbound connections than
+// intended. Confirmed 2026-12-18: this is what let a burst of cold-cache
+// lookups exhaust the kernel's conntrack table and bog down the whole box,
+// not just account-proxy.
+var streetViewLookupSem = make(chan struct{}, 20)
+
 // streetViewPanoIDIsReal reports whether panoID still resolves to real
 // Street View content, caching the result (including a negative one -
 // unlike bridgeUpstreamCachedWithHeaders, which only caches on success) so
@@ -279,6 +290,9 @@ func streetViewPanoIDIsReal(panoID string) bool {
 	if cached, err := runtimeCacheClient.Get(ctx, cacheKey).Result(); err == nil {
 		return cached == "1"
 	}
+
+	streetViewLookupSem <- struct{}{}
+	defer func() { <-streetViewLookupSem }()
 
 	valid := false
 	if body, err := streetViewLegacyMetadataLookupByID(panoID); err == nil {
