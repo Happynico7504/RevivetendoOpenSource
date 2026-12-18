@@ -43,6 +43,19 @@
 
 	post('log', 'diag-shim.js active');
 
+	// One-time check (2026-12-17): gm.io.SoundPlayer.init (MargeFile02.js)
+	// silently no-ops forever if nwf.demo.NWSound isn't defined - "demo" is
+	// not a normal NWF namespace, so this checks directly whether it's
+	// actually present on real hardware instead of guessing from indirect
+	// Debug.log signals (SoundPlayer.playSound logs unconditionally, before
+	// its own null check, so it can't tell us this either way).
+	try {
+		post('error', '[diag] nwf.demo=' + (window.nwf && typeof nwf.demo) +
+			' nwf.demo.NWSound=' + (window.nwf && nwf.demo && typeof nwf.demo.NWSound));
+	} catch (e) {
+		post('error', '[diag] nwf.demo check threw: ' + (e && e.message));
+	}
+
 	// gm.util.Debug.log/.error early-return when !gm.util.Debug.enabled - which
 	// index.html's onReady() sets to false in release builds right before
 	// constructing gm.Main, silencing every Debug.log/.error call inside the
