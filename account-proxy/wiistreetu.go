@@ -2800,7 +2800,7 @@ func parseStreetViewLegacyPanoInfo(body []byte) (*streetViewLegacyPanoInfo, erro
 		TileHeight:     tileH,
 		Zoom0Width:     zoom0W,
 		Zoom0Height:    zoom0H,
-		Links:          extractStreetViewLinks(entry),
+		Links:          filterValidStreetViewLinks(extractStreetViewLinks(entry)),
 		Lat:            lat,
 		Lng:            lng,
 		ImageDate:      extractStreetViewImageDate(entry),
@@ -3026,6 +3026,43 @@ func extractStreetViewLinks(entry []interface{}) []streetViewLegacyLink {
 		links = append(links, streetViewLegacyLink{PanoID: neighborPanoID, YawDeg: yaw})
 	}
 	return links
+}
+
+// filterValidStreetViewLinks drops any link whose target panoID doesn't
+// resolve to real Street View content - same streetViewPanoIDIsReal cache
+// filterStreetViewSpots uses for data.json, so this only pays a real network
+// cost the first time a given link is ever seen. Google's own neighbor list
+// for a pano can include IDs that no longer have real tile data behind them
+// (confirmed 2026-12-18 at a dense real-world intersection - Shibuya
+// Crossing, Tokyo - where one of four listed links pointed at a
+// metadata-only stub with no tile/zoom info at all); walking into one of
+// those appeared as a "trapped" spot, since that one direction silently led
+// nowhere while the others worked fine.
+func filterValidStreetViewLinks(links []streetViewLegacyLink) []streetViewLegacyLink {
+	if len(links) == 0 {
+		return links
+	}
+	keep := make([]bool, len(links))
+	sem := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	for i, link := range links {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(i int, panoID string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			keep[i] = streetViewPanoIDIsReal(panoID)
+		}(i, link.PanoID)
+	}
+	wg.Wait()
+
+	out := make([]streetViewLegacyLink, 0, len(links))
+	for i, link := range links {
+		if keep[i] {
+			out = append(out, link)
+		}
+	}
+	return out
 }
 
 // jsonArrIdx indexes into a decoded (json.Unmarshal'd into interface{})
