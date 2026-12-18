@@ -29,6 +29,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httputil"
 	"net/url"
 	"os"
 	"os/exec"
@@ -631,8 +632,6 @@ func main() {
 		mux.HandleFunc("/internal/coins/giftcode/create", handleInternalGiftCodeCreate)
 		mux.HandleFunc("/internal/coins/giftcode/redeem", handleInternalGiftCodeRedeem)
 		mux.HandleFunc("/internal/debug/giftcode/create", handleDebugGiftCodeCreate)
-		mux.HandleFunc("/internal/debug/streetview-native-tile", handleDebugStreetViewNativeTile)
-		mux.HandleFunc("/internal/debug/streetview-native-meta", handleDebugStreetViewNativeMeta)
 		mux.HandleFunc("/internal/mii", handleInternalMii)
 		mux.HandleFunc("/internal/web/status", handleWebStatus)
 		mux.HandleFunc("/internal/web/set-password", handleWebSetPassword)
@@ -6819,6 +6818,16 @@ func startOLVProxy() {
 	if err != nil {
 		log.Fatalf("cbk2 google cert: %v", err)
 	}
+	// Wii Street U's actual request handling (whx.cdn.nintendo.net,
+	// maps.googleapis.com, cbk2.google.com) lives in its own process now - see
+	// wiistreetu/wiistreetu.go - so a crash or resource exhaustion there (its
+	// Street View bridging code has caused real incidents: a kernel conntrack
+	// exhaustion and a Redis pool exhaustion, both in December 2026) can't take
+	// down account-proxy's otherwise-unrelated responsibilities. This process
+	// still owns the three TLS certs above (it's the one process on :443 doing
+	// SNI dispatch for every spoofed host), and just reverse-proxies the
+	// decrypted HTTP request on.
+	wiiStreetUProxy := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: "127.0.0.1:9192"})
 	// Larimar's Wii U portal (larimar.go), signed by the NN CA like olvCert.
 	larimarCert, err := tls.LoadX509KeyPair(baseCerts+"/larimar-nicochristmann-net.crt", baseCerts+"/larimar-nicochristmann-net.key")
 	if err != nil {
@@ -7092,12 +7101,8 @@ func startOLVProxy() {
 			handleHPPCapture(w, r)
 		case "npdl.cdn.pretendo.cc", "npdl.cdn.nicochristmann.net", "npdl.cdn.nicoch.net":
 			handleNpdlCDN(w, r)
-		case "whx.cdn.nintendo.net":
-			handleWiiStreetU(w, r)
-		case "maps.googleapis.com":
-			handleMapsAPIStub(w, r)
-		case "cbk2.google.com":
-			handleStreetViewStub(w, r)
+		case "whx.cdn.nintendo.net", "maps.googleapis.com", "cbk2.google.com":
+			wiiStreetUProxy.ServeHTTP(w, r)
 		case "conntest.nicochristmann.net", "conntest.nicoch.net":
 			handleConnTest(w, r)
 		case "nasc.nicochristmann.net":

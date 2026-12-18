@@ -21,12 +21,12 @@ mkdir -p "$BUILD"
 # go package (default ".") | extra source paths that are not .go files (//go:embed).
 # This table is the single source of truth: the startup build below and the
 # "rebuild + restart" requests handled by restartd both use it.
-BUILD_ORDER=(account-grpc friends-nex wiiu-chat relay-admin account-proxy mk8-authentication mk8-secure
+BUILD_ORDER=(account-grpc friends-nex wiiu-chat relay-admin account-proxy wiistreetu mk8-authentication mk8-secure
 	angry-birds-star-wars wsc-authentication wsc-secure mc-authentication mc-secure swapdoodle
 	badge-arcade-authentication badge-arcade-secure disney-infinity-3 relayhub)
 declare -A SRC_DIR=(
 	[account-grpc]=grpc-stubs [friends-nex]=friends-nex [wiiu-chat]=wiiu-chat-secure
-	[relay-admin]=relay-admin [account-proxy]=account-proxy
+	[relay-admin]=relay-admin [account-proxy]=account-proxy [wiistreetu]=wiistreetu
 	[mk8-authentication]=mk8-authentication [mk8-secure]=mk8-secure
 	[angry-birds-star-wars]=angry-birds-star-wars [wsc-authentication]=wsc-authentication
 	[wsc-secure]=wsc-secure [mc-authentication]=minecraft-authentication [mc-secure]=minecraft-secure
@@ -35,7 +35,7 @@ declare -A SRC_DIR=(
 )
 declare -A BIN_NAME=(
 	[account-grpc]=account-grpc [friends-nex]=friends-nex [wiiu-chat]=wiiu-chat [relay-admin]=relay-admin
-	[account-proxy]=account-proxy [mk8-authentication]=mk8-auth [mk8-secure]=mk8-secure
+	[account-proxy]=account-proxy [wiistreetu]=wiistreetu [mk8-authentication]=mk8-auth [mk8-secure]=mk8-secure
 	[angry-birds-star-wars]=absw [wsc-authentication]=wsc-auth [wsc-secure]=wsc-secure
 	[mc-authentication]=mc-auth [mc-secure]=mc-secure [swapdoodle]=swapdoodle
 	[badge-arcade-authentication]=badge-arcade-auth [badge-arcade-secure]=badge-arcade-secure [disney-infinity-3]=disney-infinity-3 [relayhub]=relayhub
@@ -310,6 +310,14 @@ ADMIN_PID=$!
 (autostart account-proxy "$LOG/account-proxy.log"     env GODEBUG=tls10server=1,tlsrsakex=1 "$BUILD/account-proxy") &
 PROXY_PID=$!
 
+# Wii Street U's own process (see wiistreetu/main.go) - account-proxy still owns
+# TLS termination for its three hosts and reverse-proxies the decrypted request
+# here on 127.0.0.1:9192, so a crash or resource exhaustion in this one game's
+# Street View bridging code can't take account-proxy's other responsibilities
+# down with it.
+(autostart wiistreetu "$LOG/wiistreetu.log"     "$BUILD/wiistreetu") &
+WIISTREETU_PID=$!
+
 MK8_KERBEROS_PASSWORD="$(openssl rand -hex 16)"
 export MK8_KERBEROS_PASSWORD
 (cd "$ROOT/mk8-authentication" && autostart mk8-authentication "$LOG/mk8-authentication.log" env KERBEROS_PASSWORD="$MK8_KERBEROS_PASSWORD" "$BUILD/mk8-auth") &
@@ -452,7 +460,7 @@ fi
 # list). wiiu-chat is not in it: it runs as the foreground process at the bottom
 # of this script, so it cannot be restarted on its own. restartd is not in it
 # either, so a request can never stop the thing that is listening for requests.
-SERVICES=(account-grpc friends-nex relay-admin account-proxy mk8-authentication mk8-secure
+SERVICES=(account-grpc friends-nex relay-admin account-proxy wiistreetu mk8-authentication mk8-secure
 	angry-birds-star-wars wsc-authentication wsc-secure mc-authentication mc-secure
 	swapdoodle badge-arcade-authentication badge-arcade-secure disney-infinity-3 discord-bot)
 if [ -n "$AI_BACKEND_PID" ]; then
@@ -497,7 +505,7 @@ RESTARTD_PID=$!
 
 cleanup() {
 	echo "==> shutting down..."
-	kill ${RESTARTD_PID:-} $ACCOUNT_PID $FRIENDS_PID $ADMIN_PID $PROXY_PID $MK8_AUTH_PID $MK8_SECURE_PID $ABSW_PID $WSC_AUTH_PID $WSC_SECURE_PID $MC_AUTH_PID $MC_SECURE_PID $SWAPDOODLE_PID $BA_AUTH_PID $BA_SECURE_PID $DISNEY_INFINITY_PID $BOT_PID ${MII_BOT_PID:-} ${RELAYHUB_PID:-} ${KARAOKE_HTTP_PID:-} ${KARAOKE_NEX_PID:-} 2>/dev/null || true
+	kill ${RESTARTD_PID:-} $ACCOUNT_PID $FRIENDS_PID $ADMIN_PID $PROXY_PID $WIISTREETU_PID $MK8_AUTH_PID $MK8_SECURE_PID $ABSW_PID $WSC_AUTH_PID $WSC_SECURE_PID $MC_AUTH_PID $MC_SECURE_PID $SWAPDOODLE_PID $BA_AUTH_PID $BA_SECURE_PID $DISNEY_INFINITY_PID $BOT_PID ${MII_BOT_PID:-} ${RELAYHUB_PID:-} ${KARAOKE_HTTP_PID:-} ${KARAOKE_NEX_PID:-} 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
 

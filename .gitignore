@@ -16,6 +16,7 @@ wsc-secure/datastore.json.bak-*
 
 # compiled Go binaries in source dirs
 account-proxy/account-proxy
+wiistreetu/wiistreetu
 friends-nex/friends-nex
 friends-nex/notify-test
 relay-admin/relay-admin
