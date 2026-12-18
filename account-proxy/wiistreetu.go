@@ -1209,6 +1209,45 @@ var (
 	streetViewErrorTileStyle = errorTileStyle{bg: color.RGBA{A: 0xff}, fg: color.RGBA{R: 0xff, G: 0xff, B: 0xff, A: 0xff}}
 )
 
+// mapsAttributionBarHeight is how much taller than requested we ask Google
+// to render a static map tile, purely so its mandatory "Map data (c) Google"
+// attribution bar - always drawn as a fixed-height overlay at the very
+// bottom, confirmed live 2026-12-18 by fetching one directly at 256x256 and
+// 256x278 and comparing - lands entirely within the extra strip we then crop
+// off, leaving the requested area as real, unobstructed map content. Only
+// applied to the tile grid's own exact TILE_SIZE requests (below) - see
+// copyright.html for why cropping it per-tile is fine now (a single combined
+// notice covers it there instead of repeating it on every tile).
+const mapsAttributionBarHeight = 28
+
+// tileGridSize mirrors the client-side Map stub's own TILE_SIZE (see
+// mapsAPIStubBody) - kept as a separate Go constant since nothing here
+// parses the embedded JS string, but the two must always match.
+const tileGridSize = 256
+
+// cropTopLeftPNG decodes a PNG and returns a re-encoded PNG of just its
+// top-left width x height corner, or ok=false if body isn't a decodable
+// image (a transient upstream hiccup shouldn't take the whole request down -
+// the caller just serves the uncropped bytes instead).
+func cropTopLeftPNG(body []byte, width, height int) (cropped []byte, ok bool) {
+	img, _, err := image.Decode(bytes.NewReader(body))
+	if err != nil {
+		return nil, false
+	}
+	b := img.Bounds()
+	if b.Dx() < width || b.Dy() < height {
+		return nil, false
+	}
+	rect := image.Rect(b.Min.X, b.Min.Y, b.Min.X+width, b.Min.Y+height)
+	dst := image.NewRGBA(image.Rect(0, 0, width, height))
+	draw.Draw(dst, dst.Bounds(), img, rect.Min, draw.Src)
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, dst); err != nil {
+		return nil, false
+	}
+	return buf.Bytes(), true
+}
+
 func handleMapsImageStub(w http.ResponseWriter, r *http.Request) {
 	width, height := 640, 480
 	if size := r.URL.Query().Get("size"); size != "" {
@@ -1228,8 +1267,21 @@ func handleMapsImageStub(w http.ResponseWriter, r *http.Request) {
 		height = mapsImageMaxDim
 	}
 
-	upstreamURL := "https://maps.googleapis.com" + r.URL.Path + "?" + mapsBridgeQuery(r.URL.Query())
+	cropAttribution := r.URL.Path == "/maps/api/staticmap" && width == tileGridSize && height == tileGridSize
+	query := r.URL.Query()
+	if cropAttribution {
+		query = cloneQuery(query)
+		query.Set("size", fmt.Sprintf("%dx%d", width, height+mapsAttributionBarHeight))
+	}
+	upstreamURL := "https://maps.googleapis.com" + r.URL.Path + "?" + mapsBridgeQuery(query)
 	if body, contentType, err := bridgeUpstreamCached(upstreamURL); err == nil {
+		if cropAttribution {
+			if cropped, ok := cropTopLeftPNG(body, width, height); ok {
+				body, contentType = cropped, "image/png"
+			} else {
+				log.Printf("maps.googleapis.com bridge: %s %s from %s -> failed to crop attribution bar, serving uncropped", r.Method, r.URL.Path, realIP(r))
+			}
+		}
 		log.Printf("maps.googleapis.com bridge: %s %s from %s -> real upstream (%d bytes)", r.Method, r.URL.Path, realIP(r), len(body))
 		if contentType != "" {
 			w.Header().Set("Content-Type", contentType)
