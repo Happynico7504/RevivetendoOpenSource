@@ -403,6 +403,7 @@ window.google.maps=window.google.maps||{};
 	// panBy needs to turn a pixel offset into a new center - standard Web
 	// Mercator "world coordinate" math (256px base tile, doubling per zoom
 	// level), the same convention the real Maps API itself documents.
+	var TILE_SIZE=256;
 	function lngToWorldX(lng){ return 128+lng*(256/360); }
 	function xToLng(x,zoom){ var worldX=x/Math.pow(2,zoom); return (worldX-128)*(360/256); }
 	function latToWorldY(lat){
@@ -440,21 +441,30 @@ window.google.maps=window.google.maps||{};
 			if(this.__idleTimer){ clearTimeout(this.__idleTimer); }
 			this.__idleTimer=setTimeout(function(){ self.trigger('idle'); }, 200);
 		},
-		// _refreshBackground used to fire a brand new /maps/api/staticmap
-		// image load on every single call - fine for setZoom/setMapTypeId
-		// (one call per press), but panBy/setCenter fire dozens of times
-		// per drag gesture (confirmed live 2026-12-17: 93 panBy + 169
-		// setCenter calls in one panning session), so continuous dragging
-		// queued a new full-size PNG fetch per pixel of movement, which is
-		// what made panning feel laggy/unreliable on real hardware. Throttle
-		// the actual image reload to one in flight per ~150ms; _center/
-		// _zoom themselves still update synchronously on every call (so
-		// anything reading getCenter()/getZoom() mid-drag, or the
-		// center_changed/idle events, are unaffected), only the expensive
-		// network image swap is coalesced, and it always reads the latest
-		// state when it finally fires rather than whatever was current when
-		// the throttle window opened.
+		// _refreshBackground used to fire a brand new whole-viewport
+		// /maps/api/staticmap image load on every single call - fine for
+		// setZoom/setMapTypeId (one call per press), but panBy/setCenter
+		// fire dozens of times per drag gesture (confirmed live
+		// 2026-12-17: 93 panBy + 169 setCenter calls in one panning
+		// session), so continuous dragging queued a new full-size PNG
+		// fetch per pixel of movement - and that fetch had to redraw the
+		// ENTIRE visible area from scratch every time, even though most of
+		// it was already on screen a moment ago. That's what made panning
+		// feel slow, not just the throttle's own 150ms window.
+		//
+		// Replaced with a real tile grid (TILE_SIZE px squares, the same
+		// Web Mercator world-pixel convention panBy already uses, just
+		// tile-aligned): each tile is its own small /maps/api/staticmap
+		// request, cached forever in this._tiles keyed by tx/ty/zoom/
+		// mapType. Panning only ever has to fetch the handful of NEW tiles
+		// newly exposed at an edge - every tile already on screen just
+		// gets its CSS position updated (instant, no network) rather than
+		// the whole view being re-requested. _repositionTiles does that
+		// part synchronously on every call (not throttled - it's cheap);
+		// only _doRefreshBackground's actual tile add/remove is throttled,
+		// same ~150ms coalescing as before.
 		_refreshBackground:function(){
+			this._repositionTiles();
 			var self=this;
 			if(this.__bgRefreshTimer){ return; }
 			var minInterval=150;
@@ -466,23 +476,65 @@ window.google.maps=window.google.maps||{};
 				self._doRefreshBackground();
 			}, delay);
 		},
-		_doRefreshBackground:function(){
+		_tileLayout:function(){
 			var w=this._div.offsetWidth||480, h=this._div.offsetHeight||270;
 			var zoom=this._zoom||2;
 			var lat=(this._center&&this._center._lat)||0, lng=(this._center&&this._center._lng)||0;
-			var mapType=this._mapTypeId||'roadmap';
-			var url='https://maps.googleapis.com/maps/api/staticmap?size='+w+'x'+h+'&zoom='+zoom+
-				'&center='+encodeURIComponent(lat+','+lng)+'&maptype='+encodeURIComponent(mapType)+'&format=png8&sensor=false';
-			if(!this._bgImg){
-				if(!this._div.style.position){ this._div.style.position='relative'; }
-				this._bgImg=document.createElement('img');
-				this._bgImg.style.position='absolute';
-				this._bgImg.style.top='0'; this._bgImg.style.left='0';
-				this._bgImg.style.width='100%'; this._bgImg.style.height='100%';
-				this._bgImg.style.zIndex='0';
-				this._div.appendChild(this._bgImg);
+			var scale=Math.pow(2,zoom);
+			var centerWx=lngToWorldX(lng)*scale, centerWy=latToWorldY(lat)*scale;
+			return {w:w,h:h,zoom:zoom,mapType:this._mapTypeId||'roadmap',left:centerWx-w/2,top:centerWy-h/2};
+		},
+		// Repositions every currently-loaded tile that still matches the
+		// current zoom/mapType - pure CSS, no network, safe to call on
+		// every single panBy. Tiles for a stale zoom/mapType are left
+		// alone here (still visible until _doRefreshBackground's throttled
+		// pass swaps them for the new set, which reads better than a blank
+		// gap mid-zoom).
+		_repositionTiles:function(){
+			if(!this._tiles){ return; }
+			var layout=this._tileLayout();
+			for(var key in this._tiles){
+				var t=this._tiles[key];
+				if(t.zoom!==layout.zoom || t.mapType!==layout.mapType){ continue; }
+				t.img.style.left=Math.round(t.tx*TILE_SIZE-layout.left)+'px';
+				t.img.style.top=Math.round(t.ty*TILE_SIZE-layout.top)+'px';
 			}
-			this._bgImg.src=url;
+		},
+		_doRefreshBackground:function(){
+			if(!this._div.style.position){ this._div.style.position='relative'; }
+			if(!this._tiles){ this._tiles={}; }
+			var layout=this._tileLayout();
+			// One extra ring of tiles beyond the visible edge so a small
+			// pan never immediately exposes a blank gap while its tile is
+			// still loading.
+			var margin=1;
+			var txMin=Math.floor(layout.left/TILE_SIZE)-margin, txMax=Math.floor((layout.left+layout.w)/TILE_SIZE)+margin;
+			var tyMin=Math.floor(layout.top/TILE_SIZE)-margin, tyMax=Math.floor((layout.top+layout.h)/TILE_SIZE)+margin;
+			var needed={};
+			for(var tx=txMin; tx<=txMax; tx++){
+				for(var ty=tyMin; ty<=tyMax; ty++){
+					var key=tx+'_'+ty+'_'+layout.zoom+'_'+layout.mapType;
+					needed[key]=true;
+					if(this._tiles[key]){ continue; }
+					var centerLng=xToLng((tx+0.5)*TILE_SIZE, layout.zoom);
+					var centerLat=yToLat((ty+0.5)*TILE_SIZE, layout.zoom);
+					var img=document.createElement('img');
+					img.style.position='absolute';
+					img.style.width=TILE_SIZE+'px'; img.style.height=TILE_SIZE+'px';
+					img.style.zIndex='0';
+					img.src='https://maps.googleapis.com/maps/api/staticmap?size='+TILE_SIZE+'x'+TILE_SIZE+'&zoom='+layout.zoom+
+						'&center='+encodeURIComponent(centerLat+','+centerLng)+'&maptype='+encodeURIComponent(layout.mapType)+'&format=png8&sensor=false';
+					this._div.appendChild(img);
+					this._tiles[key]={img:img, tx:tx, ty:ty, zoom:layout.zoom, mapType:layout.mapType};
+				}
+			}
+			for(var k in this._tiles){
+				if(needed[k]){ continue; }
+				var old=this._tiles[k];
+				if(old.img.parentNode){ old.img.parentNode.removeChild(old.img); }
+				delete this._tiles[k];
+			}
+			this._repositionTiles();
 		}
 	}, function(div, options){
 		this._div=div;
