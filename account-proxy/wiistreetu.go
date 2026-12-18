@@ -518,6 +518,16 @@ window.google.maps=window.google.maps||{};
 		},
 		_doRefreshBackground:function(){
 			if(!this._div){ return; }
+			// The Map constructor schedules a _refreshBackground
+			// unconditionally as soon as it's created, which can be well
+			// before its view is ever shown (confirmed live 2026-12-18:
+			// map tiles loading in the background while still on the
+			// title screen, long before Street View/the map view opens).
+			// A hidden view's div has no rendered size - skip loading
+			// until it's actually laid out; _onShow's own setCenter call
+			// (seen in the diag log every time a map view really opens)
+			// retries this naturally once it is.
+			if(!this._div.offsetWidth || !this._div.offsetHeight){ return; }
 			if(!this._div.style.position){ this._div.style.position='relative'; }
 			if(!this._tiles){ this._tiles={}; }
 			var layout=this._tileLayout();
