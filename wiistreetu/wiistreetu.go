@@ -25,6 +25,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"golang.org/x/sync/singleflight"
 	"sync/atomic"
 	"time"
 
@@ -276,6 +278,24 @@ const streetViewPanoIDValidTTL = 28 * 24 * time.Hour
 // not just account-proxy.
 var streetViewLookupSem = make(chan struct{}, 20)
 
+// streetViewLookupGroup coalesces concurrent/recursive validations of the
+// SAME panoID into a single actual lookup. Street View's neighbor graph is
+// naturally cyclic (A's neighbor list includes B, B's includes A, ...), and
+// parseStreetViewLegacyPanoInfo recurses back into streetViewPanoIDIsReal
+// (via filterValidStreetViewLinks) to validate each neighbor. Without this,
+// many concurrent callers racing to validate the same not-yet-cached panoID
+// each re-triggered their own full lookup+recurse, and since the Redis
+// cache.Set only lands after a lookup finishes, the race window stayed open
+// long enough for this to blow up combinatorially - confirmed 2026-12-18 via
+// a counter: over 400,000 duplicate validations for a single 8-pano batch,
+// still climbing after 60s. (The global semaphore made this worse, not
+// better: by serializing live lookups 20-at-a-time, it widened that race
+// window, which is why the symptom only appeared once the semaphore was
+// added.) singleflight.Do ensures each distinct panoID is actually validated
+// at most once at a time, with every other caller for that same ID just
+// waiting on and reusing that one result.
+var streetViewLookupGroup singleflight.Group
+
 // streetViewPanoIDIsReal reports whether panoID still resolves to real
 // Street View content, caching the result (including a negative one -
 // unlike bridgeUpstreamCachedWithHeaders, which only caches on success) so
@@ -291,24 +311,35 @@ func streetViewPanoIDIsReal(panoID string) bool {
 		return cached == "1"
 	}
 
-	streetViewLookupSem <- struct{}{}
-	defer func() { <-streetViewLookupSem }()
+	v, _, _ := streetViewLookupGroup.Do(cacheKey, func() (interface{}, error) {
+		// Only the network round-trip itself is gated by the semaphore - not
+		// the parse step below, since parseStreetViewLegacyPanoInfo recurses
+		// back into this same function for neighboring pano links, and that
+		// recursive call needs its own slot from this same pool. Holding our
+		// slot across the parse/recurse step let outer callers pile up
+		// waiting on children that could never get a slot because none were
+		// free - a real deadlock, not just slowness.
+		streetViewLookupSem <- struct{}{}
+		body, lookupErr := streetViewLegacyMetadataLookupByID(panoID)
+		<-streetViewLookupSem
 
-	valid := false
-	if body, err := streetViewLegacyMetadataLookupByID(panoID); err == nil {
-		if _, err := parseStreetViewLegacyPanoInfo(body); err == nil {
-			valid = true
+		valid := false
+		if lookupErr == nil {
+			if _, err := parseStreetViewLegacyPanoInfo(body, false); err == nil {
+				valid = true
+			}
 		}
-	}
 
-	val := "0"
-	if valid {
-		val = "1"
-	}
-	if err := runtimeCacheClient.Set(ctx, cacheKey, val, streetViewPanoIDValidTTL).Err(); err != nil {
-		log.Printf("streetview panoid validity cache: failed to store %s: %v", cacheKey, err)
-	}
-	return valid
+		val := "0"
+		if valid {
+			val = "1"
+		}
+		if err := runtimeCacheClient.Set(ctx, cacheKey, val, streetViewPanoIDValidTTL).Err(); err != nil {
+			log.Printf("streetview panoid validity cache: failed to store %s: %v", cacheKey, err)
+		}
+		return valid, nil
+	})
+	return v.(bool)
 }
 
 // callbackNameRe matches a Google Maps JS API callback parameter - the real
@@ -2832,7 +2863,19 @@ type streetViewLegacyLink struct {
 //	entry[2][3]    = [levels, tileSize] pair
 //	entry[2][3][0] = per-zoom-level [[w,h]] entries, one per zoom level
 //	entry[2][3][1] = [tileWidth, tileHeight]
-func parseStreetViewLegacyPanoInfo(body []byte) (*streetViewLegacyPanoInfo, error) {
+// filterLinks controls whether neighboring links get their own recursive
+// validity check (filterValidStreetViewLinks, which itself calls back into
+// streetViewPanoIDIsReal for each neighbor). Pass false for a validity-only
+// probe (e.g. from streetViewPanoIDIsReal itself, checking whether panoID
+// resolves at all): Street View's neighbor graph is naturally cyclic (A's
+// neighbor list includes B, B's includes A, ...), and recursing into it
+// created genuine circular waits - A's validation blocked on B's, B's
+// blocked on A's - that no amount of de-duplicating identical concurrent
+// requests for the same panoID could fix, since A and B are different keys
+// each legitimately waiting on the other. Confirmed 2026-12-18. Only the
+// top-level metadata fetch that actually serves a pano's links to a client
+// needs filterLinks=true.
+func parseStreetViewLegacyPanoInfo(body []byte, filterLinks bool) (*streetViewLegacyPanoInfo, error) {
 	body = bytes.TrimPrefix(bytes.TrimSpace(body), []byte(")]}'"))
 
 	var root []interface{}
@@ -2928,6 +2971,11 @@ func parseStreetViewLegacyPanoInfo(body []byte) (*streetViewLegacyPanoInfo, erro
 	lat, lng := extractStreetViewPosition(entry)
 	panoYaw, tiltYaw, tiltPitch, hasOrientation := extractStreetViewOrientation(entry)
 
+	links := extractStreetViewLinks(entry)
+	if filterLinks {
+		links = filterValidStreetViewLinks(links)
+	}
+
 	return &streetViewLegacyPanoInfo{
 		PanoID:         panoID,
 		ZoomLevels:     len(levels),
@@ -2937,7 +2985,7 @@ func parseStreetViewLegacyPanoInfo(body []byte) (*streetViewLegacyPanoInfo, erro
 		TileHeight:     tileH,
 		Zoom0Width:     zoom0W,
 		Zoom0Height:    zoom0H,
-		Links:          filterValidStreetViewLinks(extractStreetViewLinks(entry)),
+		Links:          links,
 		Lat:            lat,
 		Lng:            lng,
 		ImageDate:      extractStreetViewImageDate(entry),
@@ -3245,7 +3293,7 @@ func resolveStreetViewLegacyPanoInfo(q url.Values) (*streetViewLegacyPanoInfo, e
 		if err != nil {
 			return nil, err
 		}
-		return parseStreetViewLegacyPanoInfo(body)
+		return parseStreetViewLegacyPanoInfo(body, true)
 	}
 	if ll := q.Get("ll"); ll != "" {
 		latStr, lngStr, ok := strings.Cut(ll, ",")
@@ -3261,7 +3309,7 @@ func resolveStreetViewLegacyPanoInfo(q url.Values) (*streetViewLegacyPanoInfo, e
 		if err != nil {
 			return nil, err
 		}
-		return parseStreetViewLegacyPanoInfo(body)
+		return parseStreetViewLegacyPanoInfo(body, true)
 	}
 	return nil, fmt.Errorf("no location in request")
 }
