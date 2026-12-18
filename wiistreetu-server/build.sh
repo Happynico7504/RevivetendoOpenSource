@@ -22,10 +22,7 @@ cp recovered/js/MargeFile01.js recovered/js/MargeFile02.js recovered/js/MargeFil
 	recovered/js/MargeFile04.js recovered/js/MargeFile05.js \
 	recovered/js/MargeFileOSS.js "$OUT/"
 
-# TEMPORARY (see diag-shim.js's doc comment): prepended, not substituted, so
-# MargeFile10.js's own real bytes are untouched - remove this cat once the
-# post-MargeFile05.js stall being debugged (2026-12-15) is understood.
-cat diag-shim.js recovered/js/MargeFile10.js > "$OUT/MargeFile10.js"
+cp recovered/js/MargeFile10.js "$OUT/MargeFile10.js"
 
 # The real release-mode localization/UI data table (gm.util.Config loads this
 # single file in release builds; debug builds load several smaller ones we
