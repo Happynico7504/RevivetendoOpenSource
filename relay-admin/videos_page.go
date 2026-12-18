@@ -86,7 +86,7 @@ button.submit:disabled{opacity:.6;cursor:default}
 <h1 data-i18n="vid.h1">My Videos</h1>
 <p class="intro" data-i18n="vid.intro">Upload a video for Revivetendo TV — the video channel in the Nintendo eShop on Wii U and 3DS. Staff review every video before it goes live.</p>
 <ul class="rules">
-  <li data-i18n="vid.rule_size">Up to 300 MB and 10 minutes. MP4 works best.</li>
+  <li data-i18n="vid.rule_size">Up to 15 GB and 3 hours. MP4 works best.</li>
   <li data-i18n="vid.rule_rights">Only upload videos you made yourself or have the right to share.</li>
   <li data-i18n="vid.rule_content">Nothing offensive, nothing that breaks the law, no personal information.</li>
   <li data-i18n="vid.rule_screen">The 3DS shows videos at 400×240, so big text and simple shots look best.</li>
@@ -330,7 +330,7 @@ button.submit:disabled{opacity:.6;cursor:default}
     ev.preventDefault();
     var file = $('file').files[0];
     if (!file) return;
-    if (file.size > MAX) { msg(t('vid.err_size', 'Videos can be at most 300 MB.'), 'err'); return; }
+    if (file.size > MAX) { msg(t('vid.err_size', 'Videos can be at most 15 GB.'), 'err'); return; }
     $('go').disabled = true;
     msg(t('vid.uploading', 'Uploading… keep this page open.'));
     api('POST', 'start', { title: $('title').value, description: $('desc').value, size: file.size, rights: $('rights').checked, stereo: $('stereo').value, channel: +$('channel').value }).then(function (j) {

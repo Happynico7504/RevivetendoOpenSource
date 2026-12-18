@@ -97,9 +97,9 @@ CREATE INDEX IF NOT EXISTS eshop_video_comments_pid ON eshop_video_comments (pid
 
 const (
 	videoRoot            = "/nico-pretendo-bridge/eshop-video"
-	videoMaxUpload       = 300 << 20
+	videoMaxUpload       = 15 << 30
 	videoChunkSize       = 8 << 20 // the page sends this much per request; nginx allows 10 MB
-	videoMaxSeconds      = 600
+	videoMaxSeconds      = 3 * 3600
 	videoMaxPending      = 3 // uploading + converting + waiting for review, per account
 	videoMaxTitle        = 60
 	videoMaxDescription  = 500
@@ -279,7 +279,7 @@ func myVideosStart(w http.ResponseWriter, r *http.Request) {
 	case !videoStereoModes[req.Stereo]:
 		videoError(w, http.StatusBadRequest, "vid.err_generic", "unknown 3D layout")
 	case req.Size <= 0 || req.Size > videoMaxUpload:
-		videoError(w, http.StatusBadRequest, "vid.err_size", "Videos can be at most 300 MB.")
+		videoError(w, http.StatusBadRequest, "vid.err_size", "Videos can be at most 15 GB.")
 	case req.Channel != 0 && !videoOwnsLiveChannel(pid, req.Channel):
 		videoError(w, http.StatusBadRequest, "vid.err_generic", "unknown channel")
 	default:
@@ -541,7 +541,7 @@ func videoProcess(id int64) {
 // the i18n keys the upload page shows the uploader instead.
 const (
 	videoFailGeneric = "This video could not be converted. Try another file (MP4 works best)."
-	videoFailTooLong = "This video is longer than 10 minutes."
+	videoFailTooLong = "This video is longer than 3 hours."
 	videoFailNoVideo = "This file has no video in it."
 	videoFailStorage = "The video could not be saved to storage. Please upload it again later."
 )
