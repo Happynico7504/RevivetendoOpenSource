@@ -1042,6 +1042,15 @@ func cloneQuery(q url.Values) url.Values {
 // only on a genuine 2xx; anything else (network error, non-2xx, timeout) is
 // reported as an error so the caller can fall back to a placeholder/error
 // tile - see mapsErrorTileStyle/streetViewErrorTileStyle.
+// mapsAPIKeyQueryParam matches a "key=..." query parameter value (up to the
+// next "&" or end of string) so it can be redacted before logging a
+// maps.googleapis.com URL - these carry our real, billable API key.
+var mapsAPIKeyQueryParam = regexp.MustCompile(`([?&]key=)[^&]+`)
+
+func redactMapsAPIKey(upstreamURL string) string {
+	return mapsAPIKeyQueryParam.ReplaceAllString(upstreamURL, "${1}REDACTED")
+}
+
 func bridgeUpstream(url string) ([]byte, string, error) {
 	return bridgeUpstreamWithHeaders(url, nil)
 }
@@ -1065,6 +1074,37 @@ var mapsAPIQuotaCooldown atomic.Int64 // unix nanoseconds; 0 or past = not in co
 
 const mapsAPIQuotaCooldownDuration = 15 * time.Second
 
+// mapsAPIPacingMu/mapsAPIPacingNext serialize real upstream calls to at most
+// one per mapsAPIPacingInterval: each caller reserves the next free slot
+// (never earlier than now) and sleeps until it arrives. A plain per-call
+// time.Sleep without this would do nothing under concurrency - Go serves
+// each request on its own goroutine, so a burst of simultaneous tile
+// requests would all sleep in parallel and still fire together. This is
+// what actually keeps bursts under Google's per-second QPS limit (the 403s
+// were happening at only ~16% of the daily quota, so it's a burst-rate
+// problem, not a volume one) while leaving the mapsAPIQuotaCooldown check
+// above - and a cache hit, which never reaches this function at all - fully
+// unaffected. Per explicit instruction 2026-12-18.
+var mapsAPIPacingMu sync.Mutex
+var mapsAPIPacingNext time.Time
+
+const mapsAPIPacingInterval = 10 * time.Millisecond
+
+func mapsAPIPacingDelay() {
+	mapsAPIPacingMu.Lock()
+	now := time.Now()
+	next := mapsAPIPacingNext
+	if next.Before(now) {
+		next = now
+	}
+	mapsAPIPacingNext = next.Add(mapsAPIPacingInterval)
+	mapsAPIPacingMu.Unlock()
+
+	if wait := time.Until(next); wait > 0 {
+		time.Sleep(wait)
+	}
+}
+
 // bridgeUpstreamWithHeaders is bridgeUpstream's counterpart for requests
 // that need extra request headers - currently just
 // nativeStreetViewUserAgent, see fetchNativeStreetViewTile's doc comment for
@@ -1075,6 +1115,7 @@ func bridgeUpstreamWithHeaders(upstreamURL string, headers map[string]string) ([
 		if until := mapsAPIQuotaCooldown.Load(); until != 0 && time.Now().UnixNano() < until {
 			return nil, "", fmt.Errorf("maps API in quota cooldown")
 		}
+		mapsAPIPacingDelay()
 	}
 	req, err := http.NewRequest(http.MethodGet, upstreamURL, nil)
 	if err != nil {
@@ -1090,6 +1131,8 @@ func bridgeUpstreamWithHeaders(upstreamURL string, headers map[string]string) ([
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		if isMapsAPI && resp.StatusCode == http.StatusForbidden {
+			bodyPeek, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+			log.Printf("maps.googleapis.com bridge: got 403 for %s - body: %s", redactMapsAPIKey(upstreamURL), bodyPeek)
 			mapsAPIQuotaCooldown.Store(time.Now().Add(mapsAPIQuotaCooldownDuration).UnixNano())
 			log.Printf("maps.googleapis.com bridge: got 403, serving error tiles for %s", mapsAPIQuotaCooldownDuration)
 		}
