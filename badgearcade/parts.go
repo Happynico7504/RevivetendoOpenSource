@@ -239,6 +239,15 @@ func (c *CraneIcon) Bytes() []byte {
 	return d
 }
 
+// BuildCraneIcon makes a standalone crane icon (the machine's picture in the
+// hall) from an arbitrary image, scaled to cover 64x64.
+func BuildCraneIcon(name string, img image.Image) (*CraneIcon, error) {
+	if len(name) == 0 || len(name) >= cibNameLen {
+		return nil, fmt.Errorf("badgearcade: crane icon name %q must be 1-47 bytes", name)
+	}
+	return &CraneIcon{Name: name, Pixel: encodeRGB565Tiled(CoverImage(img, 64, 64), 64, 64)}, nil
+}
+
 // Image decodes the 64x64 icon.
 func (c *CraneIcon) Image() *image.NRGBA {
 	img := image.NewNRGBA(image.Rect(0, 0, 64, 64))

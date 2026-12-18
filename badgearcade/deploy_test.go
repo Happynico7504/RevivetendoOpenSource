@@ -36,12 +36,15 @@ func TestDeployMachine(t *testing.T) {
 	for n := 0; n < 3; n++ {
 		badges = append(badges, BuildPrize(PrizeSpec{BadgeID: uint32(900000000 + n), FileName: "Pr_T_" + string(rune('a'+n)), Category: "Test", Image: img}))
 	}
-	c, err := DeployMachine(weekly, "Pokemon_091", "Rvt_D0001", 9001, badges)
+	c, err := DeployMachine(weekly, "Pokemon_091", "Rvt_D0001", 9001, badges, [DisplayNameLanguages]string{1: "Test Set"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(c.Prizes) != 3 || c.Name != "Rvt_D0001" || c.ID != 9001 {
 		t.Fatalf("machine %+v", c.Prizes)
+	}
+	if c.DisplayName(1) != "Test Set" || c.DisplayName(0) != "Test Set" {
+		t.Fatalf("display name %q / %q, want \"Test Set\" (0 falls back to 1)", c.DisplayName(0), c.DisplayName(1))
 	}
 	for k, p := range c.MachinePrizes {
 		if int(p.Index) != k%3 {
@@ -51,7 +54,7 @@ func TestDeployMachine(t *testing.T) {
 	if _, err := c.Bytes(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := DeployMachine(weekly, "NoSuchMachine", "X", 1, badges); err == nil {
+	if _, err := DeployMachine(weekly, "NoSuchMachine", "X", 1, badges, [DisplayNameLanguages]string{1: "Test Set"}); err == nil {
 		t.Fatal("missing template accepted")
 	}
 }

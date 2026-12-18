@@ -183,7 +183,7 @@ func testBadgeArcadeSet(no int64) *badgeArcadeSet {
 	for i := 0; i < len(icon.Pix); i += 4 {
 		icon.Pix[i], icon.Pix[i+3] = 200, 255
 	}
-	return &badgeArcadeSet{No: no, PID: 1000 + no, Icon: pngEncode(icon), Names: badgeArcadeSetNames("Tester"), Badges: 1}
+	return &badgeArcadeSet{No: no, PID: 1000 + no, Icon: pngEncode(icon), Name: "Tester", Names: badgeArcadeSetNames("Tester"), Badges: 1}
 }
 
 // testBadgeArcadeStage is an approved custom stage: a 400x240 gradient.
@@ -305,6 +305,74 @@ func TestBadgeArcadeDeployments(t *testing.T) {
 	}
 	if !regexp.MustCompile(`(?s)<DateStartText>20261009<.{0,900}<RegexSetName>BonusStage</RegexSetName>.{0,900}<Value>` + badgeArcadeDeployedMachineName(2) + `</Value>`).MatchString(schedule) {
 		t.Fatal("training deployment is not today's BonusStage")
+	}
+}
+
+// TestBadgeArcadeDeploymentMultiCreator checks that a deployment mixing
+// badges from two creators gets one machine (not two) whose own in-game
+// "Set" is themed after both: display name "<name1> & <name2>'s Badges",
+// crane icon lining up both creators' set icons side by side.
+func TestBadgeArcadeDeploymentMultiCreator(t *testing.T) {
+	loadBadgeArcadeData(t, "GB_en") // skips without key/content
+	img := image.NewNRGBA(image.Rect(0, 0, 64, 64))
+	for i := range img.Pix {
+		img.Pix[i] = 150
+	}
+	var art bytes.Buffer
+	png.Encode(&art, img)
+	coloredIcon := func(r, b uint8) []byte {
+		icon := image.NewNRGBA(image.Rect(0, 0, 64, 64))
+		for i := 0; i < len(icon.Pix); i += 4 {
+			icon.Pix[i], icon.Pix[i+2], icon.Pix[i+3] = r, b, 255
+		}
+		return pngEncode(icon)
+	}
+	nico := testBadgeArcadeSet(71)
+	nico.Name, nico.Names, nico.Icon = "Nico", badgeArcadeSetNames("Nico"), coloredIcon(255, 0)
+	max := testBadgeArcadeSet(72)
+	max.Name, max.Names, max.Icon = "Max", badgeArcadeSetNames("Max"), coloredIcon(0, 255)
+	deps := []badgeArcadeDeployment{{ID: 20, Template: "Pokemon_091", Slot: "hall", Stage: testBadgeArcadeStage(35),
+		Badges: []badgeArcadeDeploymentBadge{
+			{CreationID: 61, Art: art.Bytes(), Set: nico},
+			{CreationID: 62, Art: art.Bytes(), Set: max},
+		}}}
+	day := time.Date(2026, 10, 9, 0, 0, 0, 0, time.UTC) // a Friday
+	out, _, err := generateBadgeArcadeGallery(context.Background(), "GB_en", day, nil, deps, badgeArcadeStableVariant, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, _ := loadBoss3DSKey()
+	_, payloads, err := badgearcade.ParseBOSS(key, out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, _ := badgearcade.ParseSARC(payloads[0].Content)
+	wi, _ := badgearcade.WeeklyArchiveIndex(entries)
+	weekly, _ := badgearcade.ParseSARC(entries[wi].Data)
+	files := map[string][]byte{}
+	for _, w := range weekly {
+		files[w.Name] = w.Data
+	}
+	name := badgeArcadeDeployedMachineName(20)
+	m, err := badgearcade.ParseCraneInstanceFile(files[badgearcade.CraneInstancePath(name)])
+	if err != nil {
+		t.Fatalf("machine not built: %v", err)
+	}
+	if len(m.Prizes) != 2 {
+		t.Fatalf("one machine should hold both creators' badges, got %d prizes", len(m.Prizes))
+	}
+	if m.DisplayName(1) != "Nico & Max's Badges" {
+		t.Fatalf("display name %q, want \"Nico & Max's Badges\"", m.DisplayName(1))
+	}
+	icon, err := badgearcade.ParseCraneIconFile(files[badgearcade.CraneIconPath(m.Icon)])
+	if err != nil {
+		t.Fatalf("crane icon not built: %v", err)
+	}
+	// Left half should be Nico's icon (grey art, pixel i%4==0 has 200 red/blue
+	// per testBadgeArcadeSet), right half Max's.
+	left, right := icon.Image().NRGBAAt(8, 32), icon.Image().NRGBAAt(56, 32)
+	if left == right {
+		t.Fatalf("both halves of the crane icon look identical: %v / %v", left, right)
 	}
 }
 

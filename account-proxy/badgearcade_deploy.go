@@ -70,6 +70,7 @@ type badgeArcadeDeploymentStage struct {
 type badgeArcadeSet struct {
 	No     int64 // stable per creator (badge_arcade_user_sets)
 	PID    int64
+	Name   string // plain Mii name/PNID/fallback, before Names' "<name>'s Badges" phrasing
 	Icon   []byte // 64x64 PNG
 	Names  [badgearcade.DisplayNameLanguages]string
 	Badges int // the creator's approved badges
@@ -110,13 +111,17 @@ func loadBadgeArcadeCreatorSet(ctx context.Context, pid int64, fallbackIcon []by
 	var name string
 	db.QueryRowContext(ctx, `SELECT COALESCE(NULLIF((SELECT mii_name FROM mii_names WHERE pid = $1), ''),
 		NULLIF((SELECT pnid FROM pnid_cache WHERE pid = $1), ''), 'Revivetendo')`, pid).Scan(&name)
+	set.Name = name
 	set.Names = badgeArcadeSetNames(name)
 	db.QueryRowContext(ctx, `SELECT COUNT(*) FROM badge_arcade_creations WHERE pid = $1 AND kind = 'badge' AND status = 'approved'`, pid).Scan(&set.Badges)
 	// Icon: the Mii's face on a soft background (book icons are opaque).
 	icon := image.NewNRGBA(image.Rect(0, 0, 64, 64))
 	draw.Draw(icon, icon.Bounds(), &image.Uniform{color.NRGBA{0xdb, 0xea, 0xfe, 0xff}}, image.Point{}, draw.Src)
 	if face, err := fetchBadgeArcadeGalleryImage(fmt.Sprintf("%s/mii/%d/normal_face.png", badgeArcadeGalleryAssetBase, pid)); err == nil {
-		draw.Draw(icon, icon.Bounds(), badgearcade.FitImage(face, 64, 64, color.Transparent), image.Point{}, draw.Over)
+		// The Home Menu's category circle is smaller than the 64x64 icon
+		// canvas; a full-size face overflows it, so shrink to 25%.
+		small := badgearcade.FitImage(face, 16, 16, color.Transparent)
+		draw.Draw(icon, image.Rect(24, 24, 40, 40), small, image.Point{}, draw.Over)
 	} else if art, _, err := image.Decode(bytes.NewReader(fallbackIcon)); err == nil {
 		log.Printf("badge arcade sets: creator %d has no Mii face (%v), using a badge as the icon", pid, err)
 		draw.Draw(icon, icon.Bounds(), badgearcade.FitImage(art, 64, 64, color.Transparent), image.Point{}, draw.Over)
@@ -316,6 +321,32 @@ func buildBadgeArcadeSet(set *badgeArcadeSet) (badgearcade.ArchiveFile, error) {
 	return badgearcade.ArchiveFile{Path: badgearcade.CategoryPath(name), Data: badgearcade.CompressYaz0(book.Bytes()), Kind: "Category", Name: name}, nil
 }
 
+// buildBadgeArcadeCraneIcon builds a deployment's own crane icon (the
+// machine's picture in the hall): every contributing creator's own set icon
+// (Mii face on background), lined up left to right in equal shares of the
+// 64x64 square. One creator fills the whole icon, same as before.
+func buildBadgeArcadeCraneIcon(name string, sets []*badgeArcadeSet) (badgearcade.ArchiveFile, error) {
+	if len(sets) == 0 {
+		return badgearcade.ArchiveFile{}, fmt.Errorf("no creator sets")
+	}
+	canvas := image.NewNRGBA(image.Rect(0, 0, 64, 64))
+	draw.Draw(canvas, canvas.Bounds(), &image.Uniform{color.NRGBA{0xdb, 0xea, 0xfe, 0xff}}, image.Point{}, draw.Src)
+	n := len(sets)
+	for i, set := range sets {
+		icon, _, err := image.Decode(bytes.NewReader(set.Icon))
+		if err != nil {
+			return badgearcade.ArchiveFile{}, fmt.Errorf("creator %d: bad icon: %v", set.PID, err)
+		}
+		x0, x1 := i*64/n, (i+1)*64/n
+		draw.Draw(canvas, image.Rect(x0, 0, x1, 64), badgearcade.FitImage(icon, x1-x0, 64, color.Transparent), image.Point{}, draw.Over)
+	}
+	ci, err := badgearcade.BuildCraneIcon(name, canvas)
+	if err != nil {
+		return badgearcade.ArchiveFile{}, err
+	}
+	return badgearcade.ArchiveFile{Path: badgearcade.CraneIconPath(name), Data: badgearcade.CompressYaz0(ci.Bytes()), Kind: "CraneIcon", Name: name}, nil
+}
+
 // badgeArcadeLookupAnyRegion finds a file in any region's archives.
 func badgeArcadeLookupAnyRegion(path string) ([]byte, bool) {
 	for _, prefix := range badgeArcadeGalleryPrefixes {
@@ -388,10 +419,20 @@ func applyBadgeArcadeDeployments(prefix string, kept []badgearcade.SARCEntry, sc
 			}
 			source = src.weeklyRaw
 		}
+		// Distinct creator sets among this deployment's badges, in first-seen
+		// order: the machine's own in-game "Set" (display name, crane icon)
+		// is themed after all of them together (see below), not any one
+		// Nintendo category.
+		var setOrder []int64
+		setsByNo := map[int64]*badgeArcadeSet{}
 		var badges []*badgearcade.Prize
 		for _, b := range d.Badges {
 			if p, ok := built[b.CreationID]; ok {
 				badges = append(badges, p)
+				if b.Set != nil && setsByNo[b.Set.No] == nil {
+					setsByNo[b.Set.No] = b.Set
+					setOrder = append(setOrder, b.Set.No)
+				}
 				continue
 			}
 			img, _, err := image.Decode(bytes.NewReader(b.Art))
@@ -425,17 +466,38 @@ func applyBadgeArcadeDeployments(prefix string, kept []badgearcade.SARCEntry, sc
 			built[b.CreationID] = p
 			prizes = append(prizes, p)
 			badges = append(badges, p)
+			if setsByNo[b.Set.No] == nil {
+				setsByNo[b.Set.No] = b.Set
+				setOrder = append(setOrder, b.Set.No)
+			}
 		}
 		if len(badges) == 0 {
 			log.Printf("badge arcade deploy: deployment %d has no approved badges, skipped", d.ID)
 			continue
 		}
+		var sets []*badgeArcadeSet
+		for _, no := range setOrder {
+			sets = append(sets, setsByNo[no])
+		}
 		name := badgeArcadeDeployedMachineName(d.ID)
+		// The machine's own display name is what the game's in-game "Set"
+		// (collection/completion) screen titles itself after - a separate
+		// thing from the Home Menu's per-creator category circles, so a
+		// cloned Nintendo template's own name (e.g. "Pokémon") must be
+		// replaced, or it keeps showing there instead of ours. Same 12
+		// languages/phrasing as the creator sets (badgeArcadeSetNames), on
+		// every contributing creator's name joined with " & " when there's
+		// more than one (e.g. "Nico & Max's Badges").
+		var plainNames []string
+		for _, s := range sets {
+			plainNames = append(plainNames, s.Name)
+		}
+		displayNames := badgeArcadeSetNames(strings.Join(plainNames, " & "))
 		var m *badgearcade.CraneInstance
 		if d.Layout != nil {
-			m, err = badgearcade.DeployLayout(source, *d.Layout, name, uint32(badgeArcadeCustomCraneBase+d.ID), badges)
+			m, err = badgearcade.DeployLayout(source, *d.Layout, name, uint32(badgeArcadeCustomCraneBase+d.ID), badges, displayNames)
 		} else {
-			m, err = badgearcade.DeployMachine(source, d.Template, name, uint32(badgeArcadeCustomCraneBase+d.ID), badges)
+			m, err = badgearcade.DeployMachine(source, d.Template, name, uint32(badgeArcadeCustomCraneBase+d.ID), badges, displayNames)
 		}
 		if err != nil {
 			log.Printf("badge arcade deploy: %s: deployment %d: %v", prefix, d.ID, err)
@@ -448,13 +510,24 @@ func applyBadgeArcadeDeployments(prefix string, kept []badgearcade.SARCEntry, sc
 		}
 		m.Crane = stage.Name
 		d.Physics.apply(m)
-		// Parts this region lacks (icon, obstacles, attachments) come from the
+		// The machine's own crane icon (its picture in the hall) lines up
+		// every contributing creator's Mii face, same as the stage: built
+		// fresh, not copied from Nintendo's archives.
+		icon, err := buildBadgeArcadeCraneIcon(fmt.Sprintf("Rvt_D%07d_Icon", d.ID), sets)
+		if err != nil {
+			log.Printf("badge arcade deploy: deployment %d: icon: %v", d.ID, err)
+			continue
+		}
+		m.Icon = icon.Name
+		// Parts this region lacks (obstacles, attachments) come from the
 		// template's region, else from any region: a layout may use obstacles
-		// that only shipped elsewhere.
+		// that only shipped elsewhere. The stage and the machine's own crane
+		// icon are never looked up: they're built above, not copied from
+		// Nintendo's archives.
 		var need []badgearcade.ArchiveFile
 		var missing []string
 		for _, part := range badgearcade.MachinePartPaths(m) {
-			if part.Path == stage.Path || target.has(part.Path) || copied[part.Path] {
+			if part.Path == stage.Path || part.Path == icon.Path || target.has(part.Path) || copied[part.Path] {
 				continue
 			}
 			data, ok := []byte(nil), false
@@ -475,7 +548,7 @@ func applyBadgeArcadeDeployments(prefix string, kept []badgearcade.SARCEntry, sc
 			log.Printf("badge arcade deploy: %s: deployment %d: parts in no region: %v, skipped", prefix, d.ID, missing)
 			continue
 		}
-		for _, part := range append(need, stage) {
+		for _, part := range append(need, stage, icon) {
 			if !copied[part.Path] {
 				copied[part.Path] = true
 				extra = append(extra, part)

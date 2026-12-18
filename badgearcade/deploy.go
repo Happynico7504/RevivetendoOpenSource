@@ -91,8 +91,12 @@ func TemplatePrizeCategory(weekly []byte, template string) string {
 
 // DeployMachine clones a template machine from the weekly archive as a new
 // machine holding the given badges: the template's prize spots are filled
-// with the badges in turn (so 1 badge fills every spot).
-func DeployMachine(weekly []byte, template, name string, id uint32, badges []*Prize) (*CraneInstance, error) {
+// with the badges in turn (so 1 badge fills every spot). displayNames (one
+// per DisplayNameLanguages slot, "" falls back to slot 1) replaces the
+// template's own name in every language, so the game's own "Set"/collection
+// screen (titled after the machine, not after any badge's category) shows our
+// name instead of the Nintendo franchise the template came from.
+func DeployMachine(weekly []byte, template, name string, id uint32, badges []*Prize, displayNames [DisplayNameLanguages]string) (*CraneInstance, error) {
 	if len(badges) == 0 {
 		return nil, errors.New("badgearcade: a machine needs at least one badge")
 	}
@@ -115,6 +119,12 @@ func DeployMachine(weekly []byte, template, name string, id uint32, badges []*Pr
 			return nil, err
 		}
 		c.ID, c.Name = id, name
+		for i, n := range displayNames {
+			if n == "" {
+				n = displayNames[1]
+			}
+			c.SetDisplayName(i, n)
+		}
 		c.Prizes = nil
 		for _, b := range badges {
 			c.Prizes = append(c.Prizes, b.Name())
@@ -132,8 +142,8 @@ func DeployMachine(weekly []byte, template, name string, id uint32, badges []*Pr
 
 // DeployLayout is DeployMachine on a custom layout: the template machine with
 // the layout's badge spots and obstacles, filled with the badges in turn.
-func DeployLayout(weekly []byte, l Layout, name string, id uint32, badges []*Prize) (*CraneInstance, error) {
-	c, err := DeployMachine(weekly, l.Template, name, id, badges)
+func DeployLayout(weekly []byte, l Layout, name string, id uint32, badges []*Prize, displayNames [DisplayNameLanguages]string) (*CraneInstance, error) {
+	c, err := DeployMachine(weekly, l.Template, name, id, badges, displayNames)
 	if err != nil {
 		return nil, err
 	}

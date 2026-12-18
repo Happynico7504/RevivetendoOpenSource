@@ -127,6 +127,7 @@ type CraneInstance struct {
 	UnkC4              uint32
 	Color              [3]float32
 	Type               uint32 // CraneStandard, CraneHammer, ...
+	Names              [prbNamesSize]byte // the machine's own display name (its in-game "Set" title); see DisplayName/SetDisplayName
 	Prizes             []string
 	Attachments        []string
 	FixedObjects       []string
@@ -186,6 +187,7 @@ func ParseCraneInstance(d []byte) (*CraneInstance, error) {
 		Color:        [3]float32{f32(0xC8), f32(0xCC), f32(0xD0)},
 		Type:         u32(0xD4),
 	}
+	copy(c.Names[:], d[cibNamesOff:cibNamesOff+prbNamesSize])
 	names := func(countOff, off, capacity int) ([]string, error) {
 		n := int(u32(countOff))
 		if n > capacity {
@@ -236,6 +238,13 @@ func ParseCraneInstance(d []byte) (*CraneInstance, error) {
 	return c, nil
 }
 
+// DisplayName returns the machine's own name (its in-game "Set" title) in
+// language slot i (0..15).
+func (c *CraneInstance) DisplayName(i int) string { return displayName(c.Names[:], i) }
+
+// SetDisplayName sets language slot i (at most 127 UTF-16 units).
+func (c *CraneInstance) SetDisplayName(i int, s string) { setDisplayName(c.Names[:], i, s) }
+
 // NewCraneInstance returns an empty machine in Nintendo's layout.
 func NewCraneInstance() *CraneInstance {
 	raw := make([]byte, cibSize)
@@ -254,6 +263,7 @@ func (c *CraneInstance) Bytes() ([]byte, error) {
 	}
 	put(0x08, cibSize)
 	put(0x2C, c.ID)
+	copy(d[cibNamesOff:cibNamesOff+prbNamesSize], c.Names[:])
 	for _, s := range []struct {
 		off int
 		v   string

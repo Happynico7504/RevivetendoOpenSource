@@ -33,7 +33,7 @@ func TestCrossRegionMachine(t *testing.T) {
 		if has(jpWeekly, CraneInstancePath(tp.Name)) {
 			continue
 		}
-		m, err := DeployMachine(gbData[gi].Data, tp.Name, "probe", 1, []*Prize{{Version: 3}})
+		m, err := DeployMachine(gbData[gi].Data, tp.Name, "probe", 1, []*Prize{{Version: 3}}, [DisplayNameLanguages]string{1: "probe"})
 		if err != nil {
 			continue
 		}
@@ -55,7 +55,7 @@ func TestCrossRegionMachine(t *testing.T) {
 	}
 	img.SetNRGBA(0, 0, color.NRGBA{})
 	badge := BuildPrize(PrizeSpec{BadgeID: 900000500, FileName: "Pr_X_500", Category: "Pokemon04", Image: img})
-	machine, err := DeployMachine(gbData[gi].Data, tmpl, "Rvt_X0500", 9500, []*Prize{badge})
+	machine, err := DeployMachine(gbData[gi].Data, tmpl, "Rvt_X0500", 9500, []*Prize{badge}, [DisplayNameLanguages]string{1: "Revivetendo Machine"})
 	if err != nil {
 		t.Fatal(err)
 	}
