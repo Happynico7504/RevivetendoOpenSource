@@ -39,6 +39,8 @@ import (
 	"html/template"
 	"io"
 	"log"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"strconv"
 	"strings"
@@ -289,26 +291,52 @@ func myPhotosUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	// One photo at a time (see this file's top doc comment) - up to ~6MB,
 	// plenty for a phone camera JPEG, plus multipart overhead.
-	r.Body = http.MaxBytesReader(w, r.Body, 6<<20+1<<19)
-	if err := r.ParseMultipartForm(6 << 20); err != nil {
-		http.Redirect(w, r, "/my/photos?err=Photo+too+large+(max+6MB).", http.StatusFound)
-		return
-	}
-	files := r.MultipartForm.File["photo"]
-	if len(files) == 0 {
-		http.Redirect(w, r, "/my/photos?err=No+photo+selected.", http.StatusFound)
+	//
+	// Drain the whole request body into one in-memory buffer FIRST, fully,
+	// before touching multipart parsing at all - over the 3DS's slow,
+	// trickling connection, letting ParseMultipartForm's own decoder read
+	// straight off the network (interleaving boundary-parsing state with
+	// slow reads) was the more fragile path. A plain io.ReadAll loop just
+	// keeps reading until EOF or error, nothing fancier, then the complete
+	// buffer is parsed as multipart entirely in memory - only once the
+	// whole photo has actually arrived does any processing/storage begin.
+	limited := http.MaxBytesReader(w, r.Body, 6<<20+1<<19)
+	rawBody, err := io.ReadAll(limited)
+	if err != nil {
+		http.Redirect(w, r, "/my/photos?err=Photo+too+large+(max+6MB)+or+connection+dropped.", http.StatusFound)
 		return
 	}
 
-	f, err := files[0].Open()
-	if err != nil {
+	_, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || params["boundary"] == "" {
 		http.Redirect(w, r, "/my/photos?err=Upload+failed.+Try+again.", http.StatusFound)
 		return
 	}
-	data, err := io.ReadAll(f)
-	f.Close()
-	if err != nil {
-		http.Redirect(w, r, "/my/photos?err=Upload+failed.+Try+again.", http.StatusFound)
+	mr := multipart.NewReader(bytes.NewReader(rawBody), params["boundary"])
+	var data []byte
+	for {
+		part, err := mr.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			http.Redirect(w, r, "/my/photos?err=Upload+failed.+Try+again.", http.StatusFound)
+			return
+		}
+		if part.FormName() != "photo" {
+			part.Close()
+			continue
+		}
+		data, err = io.ReadAll(part)
+		part.Close()
+		if err != nil {
+			http.Redirect(w, r, "/my/photos?err=Upload+failed.+Try+again.", http.StatusFound)
+			return
+		}
+		break
+	}
+	if len(data) == 0 {
+		http.Redirect(w, r, "/my/photos?err=No+photo+selected.", http.StatusFound)
 		return
 	}
 	image := base64.StdEncoding.EncodeToString(data)
