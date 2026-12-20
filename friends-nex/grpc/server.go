@@ -103,7 +103,14 @@ func (s *friendsServer) SendUserNotificationWiiU(ctx context.Context, req *pb.Se
 	// value, not a real type any sender ever uses - type=24 presence updates
 	// (confirmed constantly logged above, never type=0) always skipped this
 	// whole block, so the Discord ring DM silently never fired.
-	presence, isPresence := eventObject.DataHolder.Object.(*friends_wiiu_types.NintendoPresenceV2)
+	//
+	// DataHolder.Object's dynamic type is the VALUE NintendoPresenceV2, not a
+	// pointer: NewNintendoPresenceV2() returns a value, and
+	// AnyObjectHolder.ExtractFrom's own decode path stores Deref()'s result
+	// (NintendoPresenceV2.Deref() returns *npv, a dereferenced value) - a
+	// pointer type assertion here never matches, which silently kept this
+	// block dead the same way the Type==0 check originally did.
+	presence, isPresence := eventObject.DataHolder.Object.(friends_wiiu_types.NintendoPresenceV2)
 	if eventObject.Type == nintendo_notifications_constants.NotificationTypeFriendStartedTitleWiiU && isPresence && uint32(presence.Unknown2) == 0x65 {
 		go func() {
 			body, _ := json.Marshal(map[string]any{
