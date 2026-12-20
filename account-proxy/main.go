@@ -629,6 +629,7 @@ func main() {
 		mux.HandleFunc("/internal/auth", handleInternalAuth)
 		mux.HandleFunc("/internal/badge-arcade/rebuild", handleBadgeArcadeRebuild)
 		mux.HandleFunc("/internal/coins/add", handleInternalCoinsAdd)
+		mux.HandleFunc("/internal/coins/spend", handleInternalCoinsSpend)
 		mux.HandleFunc("/internal/coins/giftcode/create", handleInternalGiftCodeCreate)
 		mux.HandleFunc("/internal/coins/giftcode/redeem", handleInternalGiftCodeRedeem)
 		mux.HandleFunc("/internal/debug/giftcode/create", handleDebugGiftCodeCreate)
@@ -3880,6 +3881,34 @@ var realTaskSheetTitleIDCache sync.Map
 // unregistered bossAppId does not hit Nintendo on every poll.
 const realTitleIDNegativeTTL = 5 * time.Minute
 
+// wiiuSysMsgDefaultTitleIDs maps the system-region letter parsed from the
+// console's own BOSS User-Agent (badgeArcadeUserAgentRegionRe, confirmed by
+// its own doc comment to match Wii U's ".../5.5.5E"/"5.5.6U" form too) to the
+// region-specific Home Menu self-id used ONLY when
+// lookupRealWiiUTaskSheetTitleID's real-Nintendo round trip fails. Previously
+// this fallback was always the USA value regardless of the requesting
+// console's own region, so a EUR/JPN console got the wrong self-id - and so
+// the wrong <WoodLink> and the wrong wiiuRegionFromTaskSheetTitleID-derived
+// filtering of region-gated messages - on every lookup failure, not just
+// when Nintendo's real server happens to be unreachable.
+var wiiuSysMsgDefaultTitleIDs = map[string]string{
+	"J": "000500101004d000",
+	"U": "000500101004d100",
+	"E": "000500101004d200",
+}
+
+// wiiuSysMsgDefaultTitleID picks the fallback above for r's own system
+// region, defaulting to USA when the User-Agent doesn't carry a recognized
+// region letter.
+func wiiuSysMsgDefaultTitleID(r *http.Request) string {
+	if m := badgeArcadeUserAgentRegionRe.FindStringSubmatch(r.Header.Get("User-Agent")); m != nil {
+		if id, ok := wiiuSysMsgDefaultTitleIDs[m[1]]; ok {
+			return id
+		}
+	}
+	return wiiuSysMsgDefaultTitleIDs["U"]
+}
+
 // lookupRealWiiUTaskSheetTitleID queries the real Nintendo BOSS server for the
 // outer TaskSheet TitleId a given bossAppId is really registered under, so we
 // echo back the same value the console already expects instead of a guessed
@@ -5072,7 +5101,7 @@ func handleWiiUSysMsgTasksheet(w http.ResponseWriter, r *http.Request) bool {
 	// * conflated by reassigning this same variable from m.titleID in the
 	// * loop below, which used one console's real region value as a stand-in
 	// * for a completely different field.
-	titleID := "000500101004d100"
+	titleID := wiiuSysMsgDefaultTitleID(r)
 	if real, ok := lookupRealWiiUTaskSheetTitleID(bossAppID, taskID); ok {
 		titleID = real
 	}
@@ -7543,6 +7572,49 @@ func walletSpend(pid uint32, amount int) (int, bool) {
 	return bal, true
 }
 
+// walletSpendRef is walletSpend for an external caller (handleInternalCoinsSpend)
+// that needs the debit to be idempotent: a ref that has already been charged
+// just returns the balance recorded for it instead of charging twice, so a
+// retried call after a network timeout can't double-charge. ok is false only
+// for insufficient balance - a duplicate ref is still a success.
+func walletSpendRef(pid uint32, amount int, reason, ref string) (bal int, ok bool, err error) {
+	tx, err := db.Begin()
+	if err != nil {
+		return 0, false, err
+	}
+	defer tx.Rollback()
+	cur, err := walletApply(tx, pid)
+	if err != nil {
+		return 0, false, err
+	}
+	if ref != "" {
+		var existing int
+		err := tx.QueryRow(`SELECT balance_after FROM coin_ledger WHERE ref = $1`, ref).Scan(&existing)
+		if err == nil {
+			return existing, true, tx.Commit()
+		}
+		if err != sql.ErrNoRows {
+			return 0, false, err
+		}
+	}
+	if cur < amount {
+		return cur, false, tx.Commit()
+	}
+	bal = cur - amount
+	if _, err = tx.Exec(`UPDATE coin_wallets SET balance=$2 WHERE pid=$1`, int64(pid), bal); err != nil {
+		return 0, false, err
+	}
+	var refArg interface{}
+	if ref != "" {
+		refArg = ref
+	}
+	if _, err = tx.Exec(`INSERT INTO coin_ledger(pid, delta, balance_after, reason, ref) VALUES($1,$2,$3,$4,$5)`,
+		int64(pid), -amount, bal, reason, refArg); err != nil {
+		return 0, false, err
+	}
+	return bal, true, tx.Commit()
+}
+
 // walletAdjust adds delta coins (negative to remove), or sets the balance to *absolute when given, on pid's wallet and records
 // it in coin_ledger. Unlike the free daily grant this is NOT limited by
 // ninjaCoinCap, so supporter coins can be banked above it; the balance only
@@ -7645,6 +7717,67 @@ func handleInternalCoinsAdd(w http.ResponseWriter, r *http.Request) {
 	log.Printf("coins/add: PID %d amount %+d reason=%q ref=%q applied=%v balance=%d", pid, req.Amount, req.Reason, req.Ref, applied, bal)
 	w.Header().Set("Content-Type", "application/json")
 	fmt.Fprintf(w, `{"pid":%d,"balance":%d,"applied":%v}`, pid, bal, applied)
+}
+
+// handleInternalCoinsSpend is the debit counterpart to handleInternalCoinsAdd,
+// for a Revivetendo service that charges RevivetendoCoin for something but has
+// no Postgres connection of its own (e.g. wsc-secure's WSC online pass - see
+// its service_item.go) and so can't call walletSpend in-process. Same
+// localhost-only internal listener and PN_COIN_ADMIN_TOKEN requirement.
+//
+//	POST /internal/coins/spend
+//	{"pnid":"SomePNID" | "pid":123, "amount":3, "reason":"wsc 24h online pass", "ref":"unique-id"}
+func handleInternalCoinsSpend(w http.ResponseWriter, r *http.Request) {
+	token := os.Getenv("PN_COIN_ADMIN_TOKEN")
+	if token == "" {
+		http.Error(w, "coin admin endpoint disabled (PN_COIN_ADMIN_TOKEN unset)", http.StatusServiceUnavailable)
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	if !hmac.Equal([]byte(r.Header.Get("X-Coin-Token")), []byte(token)) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	var req struct {
+		PNID   string `json:"pnid"`
+		PID    uint32 `json:"pid"`
+		Amount int    `json:"amount"`
+		Reason string `json:"reason"`
+		Ref    string `json:"ref"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	if req.Amount <= 0 || req.Amount > 100000 || len(req.Reason) > 200 || len(req.Ref) > 100 {
+		http.Error(w, "invalid amount/reason/ref", http.StatusBadRequest)
+		return
+	}
+	pid := req.PID
+	if pid == 0 && req.PNID != "" {
+		var p int64
+		if err := db.QueryRow(`SELECT pid FROM pnid_cache WHERE lower(pnid)=lower($1)`, req.PNID).Scan(&p); err != nil {
+			http.Error(w, "unknown pnid", http.StatusNotFound)
+			return
+		}
+		pid = uint32(p)
+	}
+	if pid == 0 {
+		http.Error(w, "need pnid or pid", http.StatusBadRequest)
+		return
+	}
+	bal, ok, err := walletSpendRef(pid, req.Amount, req.Reason, req.Ref)
+	if err != nil {
+		log.Printf("coins/spend: PID %d amount %d: %v", pid, req.Amount, err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	log.Printf("coins/spend: PID %d amount %d reason=%q ref=%q ok=%v balance=%d", pid, req.Amount, req.Reason, req.Ref, ok, bal)
+	w.Header().Set("Content-Type", "application/json")
+	fmt.Fprintf(w, `{"pid":%d,"balance":%d,"ok":%v}`, pid, bal, ok)
 }
 
 // ninjaBalanceJSON formats a balance like the real service's balance object.
