@@ -6263,7 +6263,7 @@ func handleNpdlCDN(w http.ResponseWriter, r *http.Request) {
 	// notifications - an experiment: unconfirmed whether the console accepts
 	// notification payloads on this task (see n3ds_news.go).
 	if strings.Contains(r.URL.Path, "/NZOffPg/") {
-		if data := n3dsNewsOnlyFile(); data != nil {
+		if data := n3dsNewsOnlyFile(r); data != nil {
 			w.Header().Set("Connection", "close")
 			w.Header().Set("Content-Type", "application/octet-stream")
 			w.WriteHeader(http.StatusOK)
@@ -6286,7 +6286,7 @@ func handleNpdlCDN(w http.ResponseWriter, r *http.Request) {
 			}
 			if suffix == "/nt1" {
 				// Our 3DS HOME Menu notifications ride along (see n3ds_news.go).
-				data = withN3DSNews(data)
+				data = withN3DSNews(data, r)
 			}
 			w.Header().Set("Connection", "close") // see CONN_HOST_MAX comment above
 			w.Header().Set("Content-Type", "application/octet-stream")

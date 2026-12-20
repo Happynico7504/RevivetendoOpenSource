@@ -95,8 +95,8 @@ func TestXmlEscapeMessageMatchesGenuineExamples(t *testing.T) {
 // notifications hadn't changed at all.
 func TestN3dsNewsSerialStable(t *testing.T) {
 	news := []badgearcade.BOSSPayload{
-		{ProgramID: n3dsNewsTitleID, ContentDataType: n3dsNewsContentDataType, NsDataID: n3dsNewsNsDataIDBase + 7, Version: 1, Content: []byte("hello")},
-		{ProgramID: n3dsNewsTitleID, ContentDataType: n3dsNewsContentDataType, NsDataID: n3dsNewsNsDataIDBase + 3, Version: 1, Content: []byte("world")},
+		{ProgramID: n3dsNewsTitleIDs["U"], ContentDataType: n3dsNewsContentDataType, NsDataID: n3dsNewsNsDataIDBase + 7, Version: 1, Content: []byte("hello")},
+		{ProgramID: n3dsNewsTitleIDs["U"], ContentDataType: n3dsNewsContentDataType, NsDataID: n3dsNewsNsDataIDBase + 3, Version: 1, Content: []byte("world")},
 	}
 	hash1, serial1 := n3dsNewsSerial(news)
 	hash2, serial2 := n3dsNewsSerial(news)
@@ -113,7 +113,7 @@ func TestN3dsNewsSerialStable(t *testing.T) {
 	// Different content must produce a different serial, so genuinely new
 	// messages are still recognized as new.
 	news2 := append(append([]badgearcade.BOSSPayload{}, news...), badgearcade.BOSSPayload{
-		ProgramID: n3dsNewsTitleID, ContentDataType: n3dsNewsContentDataType, NsDataID: n3dsNewsNsDataIDBase + 9, Version: 1, Content: []byte("new message"),
+		ProgramID: n3dsNewsTitleIDs["U"], ContentDataType: n3dsNewsContentDataType, NsDataID: n3dsNewsNsDataIDBase + 9, Version: 1, Content: []byte("new message"),
 	})
 	_, serial3 := n3dsNewsSerial(news2)
 	if serial3 == serial1 {

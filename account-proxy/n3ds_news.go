@@ -25,6 +25,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"log"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,13 +35,42 @@ import (
 )
 
 const (
-	n3dsNewsTitleID         = 0x0004013000003502
+	// n3dsNewsTitleIDs are the Notification/News module's own ProgramID, per
+	// system region (Nintendo's standard JPN/USA/EUR system-title numbering:
+	// .../3402, .../3502, .../3602) - a BOSS payload addressed to the wrong
+	// region's ProgramID isn't the console's own notification module, so a
+	// single hardcoded USA value here silently dropped every notification on
+	// non-USA consoles. Keyed by the same J/U/E letter as
+	// badgeArcadeUserAgentRegionRe (main.go); "U" is also the fallback when
+	// the region can't be determined from the request.
 	n3dsNewsContentDataType = 0x00020001
 	n3dsNewsContentSize     = 0x17E0
 	// n3dsNewsNsDataIDBase + message id identifies a notification to the
 	// console, so each message is shown once (Nintendo's own were in the 39000s).
 	n3dsNewsNsDataIDBase = 0x00A00000
 )
+
+var n3dsNewsTitleIDs = map[string]uint64{
+	"J": 0x0004013000003402,
+	"U": 0x0004013000003502,
+	"E": 0x0004013000003602,
+}
+
+// n3dsNewsTitleIDForRequest picks the Notification module's ProgramID for the
+// requesting console's own system region, from the same User-Agent
+// region-letter convention as badgeArcadeRegionForRequest (main.go) - unlike
+// Badge Arcade, the module's ProgramID only needs the J/U/E split, not a
+// specific EU locale, so no IP geolocation fallback is needed here.
+func n3dsNewsTitleIDForRequest(r *http.Request) uint64 {
+	if r != nil {
+		if m := badgeArcadeUserAgentRegionRe.FindStringSubmatch(r.Header.Get("User-Agent")); m != nil {
+			if id, ok := n3dsNewsTitleIDs[m[1]]; ok {
+				return id
+			}
+		}
+	}
+	return n3dsNewsTitleIDs["U"]
+}
 
 func putUTF16(dst []byte, s string) {
 	for i, c := range utf16.Encode([]rune(s)) {
@@ -64,15 +94,16 @@ func buildN3DSNews(title, message string, launchTitleID uint64) []byte {
 // n3dsNewsPayloads are the active 3DS system messages as notification payloads.
 // title_id is the title a notification can launch; the old sysmsg placeholder
 // IDs (000400300000a102/b102) mean none.
-func n3dsNewsPayloads() []badgearcade.BOSSPayload {
+func n3dsNewsPayloads(r *http.Request) []badgearcade.BOSSPayload {
 	var out []badgearcade.BOSSPayload
+	programID := n3dsNewsTitleIDForRequest(r)
 	for _, m := range active3DSSysMsgs() {
 		var launch uint64
 		if !n3dsHomeMenuTitleIDs[strings.ToLower(m.titleID)] {
 			launch, _ = strconv.ParseUint(m.titleID, 16, 64)
 		}
 		out = append(out, badgearcade.BOSSPayload{
-			ProgramID:       n3dsNewsTitleID,
+			ProgramID:       programID,
 			ContentDataType: n3dsNewsContentDataType,
 			NsDataID:        uint32(n3dsNewsNsDataIDBase + m.id),
 			Version:         1,
@@ -87,15 +118,15 @@ var n3dsNewsCache sync.Map // sha256(base file + payloads) -> []byte
 // withN3DSNews returns base (a 3DS BOSS file) with the active notifications
 // appended as extra payloads; base unchanged when there are none or anything
 // fails. Re-encryption is cached per content.
-func withN3DSNews(base []byte) []byte {
-	news := n3dsNewsPayloads()
+func withN3DSNews(base []byte, r *http.Request) []byte {
+	news := n3dsNewsPayloads(r)
 	if len(news) == 0 {
 		return base
 	}
 	h := sha256.New()
 	h.Write(base)
 	for _, p := range news {
-		fmt.Fprintf(h, "|%d|%x", p.NsDataID, p.Content)
+		fmt.Fprintf(h, "|%d|%d|%x", p.ProgramID, p.NsDataID, p.Content)
 	}
 	key := string(h.Sum(nil))
 	if v, ok := n3dsNewsCache.Load(key); ok {
@@ -141,7 +172,7 @@ func n3dsNewsSerial(news []badgearcade.BOSSPayload) (hash []byte, serial uint64)
 	h := sha256.New()
 	var maxNsDataID uint32
 	for _, p := range news {
-		fmt.Fprintf(h, "|%d|%x", p.NsDataID, p.Content)
+		fmt.Fprintf(h, "|%d|%d|%x", p.ProgramID, p.NsDataID, p.Content)
 		if p.NsDataID > maxNsDataID {
 			maxNsDataID = p.NsDataID
 		}
@@ -152,8 +183,8 @@ func n3dsNewsSerial(news []badgearcade.BOSSPayload) (hash []byte, serial uint64)
 
 // n3dsNewsOnlyFile is a BOSS file carrying just the notifications, for tasks
 // we have no content of our own for (NZOffPg); nil when there are none.
-func n3dsNewsOnlyFile() []byte {
-	news := n3dsNewsPayloads()
+func n3dsNewsOnlyFile(r *http.Request) []byte {
+	news := n3dsNewsPayloads(r)
 	if len(news) == 0 {
 		return nil
 	}

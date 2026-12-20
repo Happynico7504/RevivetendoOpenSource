@@ -39,7 +39,7 @@ func TestBuildN3DSNewsMatchesNintendo(t *testing.T) {
 	}
 	var real []byte
 	for _, p := range payloads {
-		if p.ProgramID == n3dsNewsTitleID {
+		if p.ProgramID == n3dsNewsTitleIDs["U"] {
 			if p.ContentDataType != n3dsNewsContentDataType {
 				t.Fatalf("content type %#x", p.ContentDataType)
 			}
@@ -63,7 +63,7 @@ func TestBuildN3DSNewsMatchesNintendo(t *testing.T) {
 
 	// And the carrier: nt1 with our notifications appended still parses, with
 	// Nintendo's payload first and ours after it.
-	extra := badgearcade.BOSSPayload{ProgramID: n3dsNewsTitleID, ContentDataType: n3dsNewsContentDataType, NsDataID: n3dsNewsNsDataIDBase + 1, Version: 1, Content: buildN3DSNews("Test", "Hello", 0)}
+	extra := badgearcade.BOSSPayload{ProgramID: n3dsNewsTitleIDs["U"], ContentDataType: n3dsNewsContentDataType, NsDataID: n3dsNewsNsDataIDBase + 1, Version: 1, Content: buildN3DSNews("Test", "Hello", 0)}
 	serial, base, _ := badgearcade.ParseBOSS(key, raw)
 	out, err := badgearcade.BuildBOSS(key, serial, append(base, extra), nil)
 	if err != nil {
