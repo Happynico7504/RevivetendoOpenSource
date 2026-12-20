@@ -7446,7 +7446,20 @@ func startOLVProxy() {
 			handleOLV(w, r)
 		}
 	}
-	srv := &http.Server{Handler: http.HandlerFunc(dispatch), ErrorLog: log.New(tlsHandshakeErrorWriter{}, "", log.LstdFlags)}
+	srv := &http.Server{
+		Handler:  http.HandlerFunc(dispatch),
+		ErrorLog: log.New(tlsHandshakeErrorWriter{}, "", log.LstdFlags),
+		// No timeouts here at all meant a stalled/dropped connection (the
+		// 3DS's weak WiFi doing this to a 3DS Photos upload is what
+		// surfaced it) could leave a request hanging forever, since
+		// nothing ever bounded how long a read or write could sit idle.
+		// Generous enough that nothing else on this shared listener -
+		// mostly small request/response Nintendo-API-style traffic -
+		// should ever legitimately need more.
+		ReadTimeout:  5 * time.Minute,
+		WriteTimeout: 5 * time.Minute,
+		IdleTimeout:  2 * time.Minute,
+	}
 	log.Printf("OLV proxy listening on 127.0.0.1:7443")
 	if err := srv.Serve(tlsLn); err != nil {
 		log.Fatalf("olv server: %v", err)

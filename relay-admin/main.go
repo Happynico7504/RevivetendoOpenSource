@@ -730,7 +730,18 @@ func main() {
 		registerUserPhotos(photosMux)
 		const photosAddr = "127.0.0.1:7575"
 		log.Printf("relay-admin (my-photos) listening on %s", photosAddr)
-		log.Fatal(http.ListenAndServe(photosAddr, themeMiddleware(photosMux)))
+		// Dedicated to this one feature, so safe to bound generously but
+		// finitely: with no timeout at all, a dropped/stalled connection
+		// from the 3DS's weak WiFi mid-upload left the request hanging
+		// forever instead of ever actually failing.
+		srv := &http.Server{
+			Addr:         photosAddr,
+			Handler:      themeMiddleware(photosMux),
+			ReadTimeout:  5 * time.Minute,
+			WriteTimeout: 5 * time.Minute,
+			IdleTimeout:  2 * time.Minute,
+		}
+		log.Fatal(srv.ListenAndServe())
 	}()
 
 	addr := "127.0.0.1:9004"
