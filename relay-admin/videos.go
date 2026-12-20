@@ -708,7 +708,7 @@ func videoConvert(id int64) (int, error) {
 	var stereo string
 	db.QueryRow(`SELECT stereo FROM eshop_videos WHERE id = $1`, id).Scan(&stereo)
 	src := filepath.Join(dir, "source")
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Hour)
 	defer cancel()
 
 	// Probe with the system ffprobe; it reads everything a browser upload could be.
