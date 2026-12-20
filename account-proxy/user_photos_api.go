@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // handleInternalUserPhotos is called by relay-admin (the /my/photos
@@ -112,11 +113,28 @@ func handleUserPhotosUpload(w http.ResponseWriter, r *http.Request) {
 		}
 		fullKey := userPhotoFullKey(req.PID, row.ID)
 		thumbKey := userPhotoThumbKey(req.PID, row.ID)
-		if err := putUserPhotoObject(fullKey, full); err != nil {
+		// Both PUTs go to the same S3 bucket over independent connections -
+		// running them concurrently instead of one after another roughly
+		// halves this step's contribution to total upload latency, which
+		// matters on the 3DS's already-slow connection (see relay-admin's
+		// user_photos_page.go for the rest of that fix).
+		var fullErr, thumbErr error
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			fullErr = putUserPhotoObject(fullKey, full)
+		}()
+		go func() {
+			defer wg.Done()
+			thumbErr = putUserPhotoObject(thumbKey, thumb)
+		}()
+		wg.Wait()
+		if fullErr != nil {
 			deleteUserPhotoRow(req.PID, row.ID)
 			continue
 		}
-		if err := putUserPhotoObject(thumbKey, thumb); err != nil {
+		if thumbErr != nil {
 			deleteUserPhotoRow(req.PID, row.ID)
 			deleteUserPhotoObject(fullKey)
 			continue

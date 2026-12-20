@@ -12,7 +12,7 @@ package main
 // of the (desktop-oriented) Revivetendo dashboard.
 //
 //	GET  /my/photos                      the page (photos rendered server-side)
-//	POST /my/photos/upload               multipart, field "photos" (multiple) - redirects back
+//	POST /my/photos/upload               multipart, field "photo" (one) - redirects back
 //	POST /my/photos/delete/{id}           delete one - redirects back
 //	GET  /my/photos/thumb/{id}            thumbnail JPEG
 //	GET  /my/photos/full/{id}              full JPEG (preview/lightbox)
@@ -23,6 +23,11 @@ package main
 // fetch(), FormData, async/await, or arrow functions. A real multipart form
 // submission with a redirect-after-post response needs none of that and has
 // worked on every browser since the 1990s.
+//
+// One photo per submission on purpose, not userPhotosMaxPerUser at once -
+// the 3DS's WiFi radio is slow enough that batching several photos into one
+// multipart body reliably timed out before the upload even finished
+// transferring, let alone before account-proxy got to process it.
 
 import (
 	"bytes"
@@ -282,42 +287,42 @@ func myPhotosUpload(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/my/login", http.StatusFound)
 		return
 	}
-	// 25 photos at up to ~8MB each (phone camera JPEGs) plus form overhead.
-	r.Body = http.MaxBytesReader(w, r.Body, 25*8<<20+1<<20)
-	if err := r.ParseMultipartForm(8 << 20); err != nil {
-		http.Redirect(w, r, "/my/photos?err=Upload+too+large.", http.StatusFound)
+	// One photo at a time (see this file's top doc comment) - up to ~6MB,
+	// plenty for a phone camera JPEG, plus multipart overhead.
+	r.Body = http.MaxBytesReader(w, r.Body, 6<<20+1<<19)
+	if err := r.ParseMultipartForm(6 << 20); err != nil {
+		http.Redirect(w, r, "/my/photos?err=Photo+too+large+(max+6MB).", http.StatusFound)
 		return
 	}
-	files := r.MultipartForm.File["photos"]
+	files := r.MultipartForm.File["photo"]
 	if len(files) == 0 {
-		http.Redirect(w, r, "/my/photos?err=No+photos+selected.", http.StatusFound)
+		http.Redirect(w, r, "/my/photos?err=No+photo+selected.", http.StatusFound)
 		return
 	}
 
-	images := make([]string, 0, len(files))
-	for _, fh := range files {
-		f, err := fh.Open()
-		if err != nil {
-			continue
-		}
-		data, err := io.ReadAll(f)
-		f.Close()
-		if err != nil {
-			continue
-		}
-		images = append(images, base64.StdEncoding.EncodeToString(data))
+	f, err := files[0].Open()
+	if err != nil {
+		http.Redirect(w, r, "/my/photos?err=Upload+failed.+Try+again.", http.StatusFound)
+		return
 	}
+	data, err := io.ReadAll(f)
+	f.Close()
+	if err != nil {
+		http.Redirect(w, r, "/my/photos?err=Upload+failed.+Try+again.", http.StatusFound)
+		return
+	}
+	image := base64.StdEncoding.EncodeToString(data)
 
 	var result struct {
 		Created []any `json:"created"`
 		Skipped int   `json:"skipped"`
 	}
-	if err := userPhotosCall("POST", "/upload", map[string]any{"pid": pid, "images": images}, &result); err != nil {
+	if err := userPhotosCall("POST", "/upload", map[string]any{"pid": pid, "images": []string{image}}, &result); err != nil {
 		http.Redirect(w, r, "/my/photos?err=Upload+failed.+Try+again.", http.StatusFound)
 		return
 	}
 	if result.Skipped > 0 {
-		http.Redirect(w, r, "/my/photos?err=Library+full+at+"+strconv.Itoa(userPhotosMaxPerUser)+"+-+some+photos+were+skipped.", http.StatusFound)
+		http.Redirect(w, r, "/my/photos?err=Library+full+at+"+strconv.Itoa(userPhotosMaxPerUser)+".", http.StatusFound)
 		return
 	}
 	http.Redirect(w, r, "/my/photos", http.StatusFound)
@@ -396,13 +401,13 @@ button.submit{background:#2563eb;color:#fff;border:none;border-radius:6px;paddin
   </form>
 </div>
 <h1>3DS Photos</h1>
-<p class="intro">Photo management for your 3DS Miiverse posts. Upload photos here on your 3DS, then pick one when posting.</p>
+<p class="intro">Photo management for your 3DS Miiverse posts. Upload photos here on your 3DS, then pick one when posting. One photo at a time, max 6MB - uploading several at once is more likely to time out on the 3DS's connection.</p>
 
 {{if .Error}}<p class="msg err">{{.Error}}</p>{{end}}
 
 <div class="upload">
   <form method="post" action="/my/photos/upload" enctype="multipart/form-data">
-    <input type="file" name="photos" accept="image/jpeg,image/png" multiple><br>
+    <input type="file" name="photo" accept="image/jpeg,image/png"><br>
     <button class="submit" type="submit">Upload</button>
   </form>
 </div>
