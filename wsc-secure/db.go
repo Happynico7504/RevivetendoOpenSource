@@ -22,6 +22,8 @@ var rankingScoresCol *mongo.Collection
 var rankingCommonDataCol *mongo.Collection
 var juxtCommunitiesCol *mongo.Collection
 var clubSearchesCol *mongo.Collection
+var serviceItemRightsCol *mongo.Collection
+var serviceItemUserInfoCol *mongo.Collection
 
 func connectDB() {
 	uri := os.Getenv("MONGO_URI")
@@ -42,6 +44,8 @@ func connectDB() {
 	rankingScoresCol = db.Collection("ranking_scores")
 	rankingCommonDataCol = db.Collection("ranking_common_data")
 	clubSearchesCol = db.Collection("club_searches")
+	serviceItemRightsCol = db.Collection("service_item_rights")
+	serviceItemUserInfoCol = db.Collection("service_item_user_info")
 	p2pLoadHistory(db)
 	// Same MongoDB instance, different logical database - Juxt (the Miiverse
 	// revival) owns the real club/community names, keyed by the same club code
@@ -574,4 +578,56 @@ func dbRecordClubSearch(pid uint32, tags []string, resultCount int) {
 		}
 		clubSearchesCol.UpdateOne(context.Background(), bson.D{{Key: "_id", Value: region + "_" + codeStr}}, update, options.Update().SetUpsert(true))
 	}
+}
+
+// dbHasActiveServiceItemRight reports whether pid currently owns an unexpired
+// WSC 24h online pass (see service_item.go).
+func dbHasActiveServiceItemRight(pid uint32) bool {
+	expiresAt, ok := dbGetServiceItemRight(pid)
+	return ok && time.Now().Before(expiresAt)
+}
+
+// dbGetServiceItemRight returns pid's current pass deadline, if any (ok is
+// false when the player never bought one - the zero Time is not meaningful
+// then).
+func dbGetServiceItemRight(pid uint32) (time.Time, bool) {
+	var doc struct {
+		ExpiresAt int64 `bson:"expires_at"`
+	}
+	if err := serviceItemRightsCol.FindOne(context.Background(), bson.D{{Key: "_id", Value: pid}}).Decode(&doc); err != nil {
+		return time.Time{}, false
+	}
+	return time.Unix(doc.ExpiresAt, 0), true
+}
+
+// dbSetServiceItemRight grants pid a 24h pass expiring at expiresAt.
+func dbSetServiceItemRight(pid uint32, expiresAt time.Time) {
+	update := bson.D{{Key: "$set", Value: bson.D{
+		{Key: "expires_at", Value: expiresAt.Unix()},
+		{Key: "granted_at", Value: time.Now().Unix()},
+	}}}
+	serviceItemRightsCol.UpdateOne(context.Background(), bson.D{{Key: "_id", Value: pid}}, update, options.Update().SetUpsert(true))
+}
+
+// dbLoadServiceItemUserInfo returns the saved entry-ticket count and opaque
+// application buffer the game stores server-side via ServiceItem
+// LoadUserInfo/SaveUserInfo (zero values when never saved).
+func dbLoadServiceItemUserInfo(pid uint32) (uint32, []byte) {
+	var doc struct {
+		Tickets uint32 `bson:"tickets"`
+		Buffer  []byte `bson:"buffer"`
+	}
+	if err := serviceItemUserInfoCol.FindOne(context.Background(), bson.D{{Key: "_id", Value: pid}}).Decode(&doc); err != nil {
+		return 0, nil
+	}
+	return doc.Tickets, doc.Buffer
+}
+
+// dbSaveServiceItemUserInfo persists the opaque application buffer the game
+// sends back via SaveUserInfo. The ticket count is intentionally not taken
+// from the client - dbHasActiveServiceItemRight (the paid 24h window) is
+// what actually decides NumTotalEntryTicket on the next LoadUserInfo.
+func dbSaveServiceItemUserInfo(pid uint32, buffer []byte) {
+	update := bson.D{{Key: "$set", Value: bson.D{{Key: "buffer", Value: buffer}}}}
+	serviceItemUserInfoCol.UpdateOne(context.Background(), bson.D{{Key: "_id", Value: pid}}, update, options.Update().SetUpsert(true))
 }

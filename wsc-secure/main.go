@@ -1480,20 +1480,11 @@ func main() {
 			methodID := request.MethodID()
 			params := request.Parameters()
 			client := packet.Sender()
-			// Proto 0x77 method 0xc appears to be a US-region DataStore SearchObject variant.
-			// Try parsing it as DataStoreSearchParam; if it parses cleanly, run the same
-			// search logic so these connections don't silently fail and cause a core timeout.
-			if protoID == 0x77 && methodID == datastore.MethodSearchObject {
-				go func() {
-					fmt.Printf("Proto77 SearchObject: PID=%d params=%x\n", client.PID(), params)
-					result := datastore.NewDataStoreSearchResult()
-					result.TotalCount = 0
-					result.TotalCountType = 1
-					result.Result = []*datastore.DataStoreMetaInfo{}
-					out := nex.NewStreamOut(nexServer)
-					out.WriteStructure(result)
-					sendResponse(client, 0x77, callID, datastore.MethodSearchObject, out.Bytes())
-				}()
+			// Protocol 0x77 is WSC's ServiceItem (eShop/online-pass) protocol, not a
+			// DataStore SearchObject variant - see service_item.go's package comment
+			// for how that was confirmed and why method 0xc looked like SearchObject.
+			if protoID == serviceItemProtocolID {
+				go handleServiceItem(client, callID, methodID, params)
 				return
 			}
 			go func() {
