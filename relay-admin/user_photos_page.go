@@ -11,12 +11,18 @@ package main
 // (see registerUserPhotos's own doc comment) - no links out to the rest
 // of the (desktop-oriented) Revivetendo dashboard.
 //
-//	GET  /my/photos                      the page
-//	GET  /my/photos/api/list              own photos
-//	POST /my/photos/api/upload            multipart, field "photos" (multiple)
-//	POST /my/photos/api/delete/{id}         delete one
-//	GET  /my/photos/thumb/{id}              thumbnail JPEG
-//	GET  /my/photos/full/{id}               full JPEG (preview/lightbox)
+//	GET  /my/photos                      the page (photos rendered server-side)
+//	POST /my/photos/upload               multipart, field "photos" (multiple) - redirects back
+//	POST /my/photos/delete/{id}           delete one - redirects back
+//	GET  /my/photos/thumb/{id}            thumbnail JPEG
+//	GET  /my/photos/full/{id}              full JPEG (preview/lightbox)
+//
+// Plain <form> posts throughout, no JS at all: this page is opened on the
+// 3DS's own Spider browser, which - like OLV's webview (same WebKit/NetFront
+// lineage, see new-post-view.ts's own history) - turned out not to have
+// fetch(), FormData, async/await, or arrow functions. A real multipart form
+// submission with a redirect-after-post response needs none of that and has
+// worked on every browser since the 1990s.
 
 import (
 	"bytes"
@@ -52,9 +58,8 @@ func registerUserPhotos(mux *http.ServeMux) {
 	mux.HandleFunc("/my/logout", photosLogoutHandler)
 	mux.HandleFunc("/my/photos", myPhotosPage)
 	mux.HandleFunc("/my/photos/", myPhotosPage)
-	mux.HandleFunc("/my/photos/api/list", myPhotosList)
-	mux.HandleFunc("/my/photos/api/upload", myPhotosUpload)
-	mux.HandleFunc("/my/photos/api/delete/", myPhotosDelete)
+	mux.HandleFunc("/my/photos/upload", myPhotosUpload)
+	mux.HandleFunc("/my/photos/delete/", myPhotosDelete)
 	mux.HandleFunc("/my/photos/thumb/", myPhotosServe("thumb"))
 	mux.HandleFunc("/my/photos/full/", myPhotosServe("full"))
 }
@@ -224,55 +229,68 @@ func userPhotosCall(method, path string, body any, out any) error {
 	return nil
 }
 
+type myPhotosPageData struct {
+	Photos []myPhotosPagePhoto
+	Count  int
+	Max    int
+	Error  string
+}
+
+type myPhotosPagePhoto struct {
+	ID int64
+}
+
 func myPhotosPage(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/my/photos" && r.URL.Path != "/my/photos/" {
 		http.NotFound(w, r)
 		return
 	}
-	if _, ok := mySessionPID(r); !ok {
+	pid, ok := mySessionPID(r)
+	if !ok {
 		http.Redirect(w, r, "/my/login", http.StatusFound)
 		return
 	}
-	w.Header().Set("Content-Type", "text/html")
-	w.Header().Set("Cache-Control", "no-store")
-	myPhotosTmpl.Execute(w, nil)
-}
 
-func myPhotosList(w http.ResponseWriter, r *http.Request) {
-	pid, ok := mySessionPID(r)
-	if !ok {
-		jsonOutRA(w, http.StatusUnauthorized, map[string]any{"error": "sign in first"})
-		return
-	}
+	data := myPhotosPageData{Max: userPhotosMaxPerUser}
 	var result struct {
-		OK     bool `json:"ok"`
 		Photos []struct {
-			ID        int64  `json:"id"`
-			CreatedAt string `json:"created_at"`
+			ID int64 `json:"id"`
 		} `json:"photos"`
 	}
 	if err := userPhotosCall("GET", "/?pid="+strconv.FormatInt(pid, 10), nil, &result); err != nil {
-		jsonOutRA(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
-		return
+		data.Error = "Could not load your photos. Try again later."
+	} else {
+		for _, p := range result.Photos {
+			data.Photos = append(data.Photos, myPhotosPagePhoto{ID: p.ID})
+		}
+		data.Count = len(data.Photos)
 	}
-	jsonOutRA(w, http.StatusOK, map[string]any{"ok": true, "photos": result.Photos, "max": userPhotosMaxPerUser})
+	if msg := r.URL.Query().Get("err"); msg != "" && data.Error == "" {
+		data.Error = msg
+	}
+
+	w.Header().Set("Content-Type", "text/html")
+	w.Header().Set("Cache-Control", "no-store")
+	myPhotosTmpl.Execute(w, data)
 }
 
+// myPhotosUpload/myPhotosDelete are classic redirect-after-post handlers,
+// not JSON APIs - see this file's own top doc comment for why.
 func myPhotosUpload(w http.ResponseWriter, r *http.Request) {
 	pid, ok := mySessionPID(r)
 	if !ok {
-		jsonOutRA(w, http.StatusUnauthorized, map[string]any{"error": "sign in first"})
+		http.Redirect(w, r, "/my/login", http.StatusFound)
 		return
 	}
 	// 25 photos at up to ~8MB each (phone camera JPEGs) plus form overhead.
 	r.Body = http.MaxBytesReader(w, r.Body, 25*8<<20+1<<20)
 	if err := r.ParseMultipartForm(8 << 20); err != nil {
-		jsonOutRA(w, http.StatusBadRequest, map[string]any{"error": "upload too large"})
+		http.Redirect(w, r, "/my/photos?err=Upload+too+large.", http.StatusFound)
 		return
 	}
 	files := r.MultipartForm.File["photos"]
 	if len(files) == 0 {
-		jsonOutRA(w, http.StatusBadRequest, map[string]any{"error": "no photos sent"})
+		http.Redirect(w, r, "/my/photos?err=No+photos+selected.", http.StatusFound)
 		return
 	}
 
@@ -291,33 +309,31 @@ func myPhotosUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var result struct {
-		OK      bool  `json:"ok"`
 		Created []any `json:"created"`
 		Skipped int   `json:"skipped"`
 	}
 	if err := userPhotosCall("POST", "/upload", map[string]any{"pid": pid, "images": images}, &result); err != nil {
-		jsonOutRA(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		http.Redirect(w, r, "/my/photos?err=Upload+failed.+Try+again.", http.StatusFound)
 		return
 	}
-	jsonOutRA(w, http.StatusOK, map[string]any{"ok": true, "created": len(result.Created), "skipped": result.Skipped})
+	if result.Skipped > 0 {
+		http.Redirect(w, r, "/my/photos?err=Library+full+at+"+strconv.Itoa(userPhotosMaxPerUser)+"+-+some+photos+were+skipped.", http.StatusFound)
+		return
+	}
+	http.Redirect(w, r, "/my/photos", http.StatusFound)
 }
 
 func myPhotosDelete(w http.ResponseWriter, r *http.Request) {
 	pid, ok := mySessionPID(r)
 	if !ok {
-		jsonOutRA(w, http.StatusUnauthorized, map[string]any{"error": "sign in first"})
+		http.Redirect(w, r, "/my/login", http.StatusFound)
 		return
 	}
-	id := strings.TrimPrefix(r.URL.Path, "/my/photos/api/delete/")
-	if id == "" {
-		jsonOutRA(w, http.StatusBadRequest, map[string]any{"error": "missing id"})
-		return
+	id := strings.TrimPrefix(r.URL.Path, "/my/photos/delete/")
+	if id != "" {
+		userPhotosCall("POST", "/"+id+"/delete", map[string]any{"pid": pid}, nil)
 	}
-	if err := userPhotosCall("POST", "/"+id+"/delete", map[string]any{"pid": pid}, nil); err != nil {
-		jsonOutRA(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
-		return
-	}
-	jsonOutRA(w, http.StatusOK, map[string]any{"ok": true})
+	http.Redirect(w, r, "/my/photos", http.StatusFound)
 }
 
 func myPhotosServe(kind string) http.HandlerFunc {
@@ -357,21 +373,19 @@ var myPhotosTmpl = template.Must(template.New("my-photos").Parse(`<!DOCTYPE html
 body{font-family:system-ui,sans-serif;max-width:720px;margin:2rem auto;padding:0 1rem;color:#222}
 h1{font-size:1.3rem;margin-bottom:.5rem}
 .nav{display:flex;align-items:center;gap:.5rem;margin-bottom:1.5rem;font-size:.875rem}
-.nav a{color:#2563eb}
 form.logout-form{display:inline;margin:0}
 button.logout-btn{background:none;border:none;color:#dc2626;font-size:.875rem;cursor:pointer;padding:0;text-decoration:underline}
 .intro{color:#444;font-size:.9rem;line-height:1.45}
 .upload{border:1px dashed #cbd5e1;border-radius:8px;padding:1rem;margin:1rem 0 1.5rem;text-align:center}
 .upload input[type=file]{margin-bottom:.5rem}
 button.submit{background:#2563eb;color:#fff;border:none;border-radius:6px;padding:.5rem 1.1rem;font:inherit;cursor:pointer}
-button.submit:disabled{opacity:.6;cursor:default}
-.msg{font-size:.875rem;margin-top:.6rem;min-height:1.2em}
-.msg.err{color:#991b1b}.msg.ok{color:#166534}
+.msg.err{color:#991b1b;font-size:.875rem;margin-bottom:1rem}
 .count{font-size:.8rem;color:#666;margin-bottom:.5rem}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:.6rem}
 .cell{position:relative;border:1px solid #e4e4e7;border-radius:8px;overflow:hidden;aspect-ratio:1/1;background:#f4f4f5}
 .cell img{width:100%;height:100%;object-fit:cover;display:block}
-.cell button{position:absolute;top:4px;right:4px;background:rgba(220,38,38,.9);color:#fff;border:none;border-radius:999px;width:22px;height:22px;font-size:13px;line-height:1;cursor:pointer}
+.cell form{position:absolute;top:4px;right:4px;margin:0}
+.cell button{background:rgba(220,38,38,.9);color:#fff;border:none;border-radius:999px;width:22px;height:22px;font-size:13px;line-height:1;cursor:pointer}
 .empty{color:#666;font-size:.9rem}
 </style>
 </head>
@@ -384,79 +398,29 @@ button.submit:disabled{opacity:.6;cursor:default}
 <h1>3DS Photos</h1>
 <p class="intro">Photo management for your 3DS Miiverse posts. Upload photos here on your 3DS, then pick one when posting.</p>
 
+{{if .Error}}<p class="msg err">{{.Error}}</p>{{end}}
+
 <div class="upload">
-  <form id="upload-form">
-    <input id="file-input" type="file" accept="image/jpeg,image/png" multiple><br>
-    <button id="upload-btn" class="submit" type="submit">Upload</button>
+  <form method="post" action="/my/photos/upload" enctype="multipart/form-data">
+    <input type="file" name="photos" accept="image/jpeg,image/png" multiple><br>
+    <button class="submit" type="submit">Upload</button>
   </form>
-  <div id="upload-msg" class="msg"></div>
 </div>
 
-<div id="count" class="count"></div>
-<div id="grid" class="grid"></div>
-
-<script>
-const MAX = 25;
-function esc(s){return String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
-
-async function load() {
-  const res = await fetch('/my/photos/api/list');
-  const data = await res.json();
-  if (!data.ok) return;
-  document.getElementById('count').textContent = data.photos.length + ' / ' + data.max + ' photos';
-  const grid = document.getElementById('grid');
-  if (data.photos.length === 0) {
-    grid.innerHTML = '<p class="empty">No photos yet - upload some above.</p>';
-    return;
-  }
-  grid.innerHTML = data.photos.map(p =>
-    '<div class="cell" data-id="' + p.id + '">' +
-      '<img src="/my/photos/thumb/' + p.id + '" loading="lazy">' +
-      '<button type="button" data-del="' + p.id + '">&times;</button>' +
-    '</div>'
-  ).join('');
-}
-
-document.getElementById('grid').addEventListener('click', async (e) => {
-  const id = e.target.getAttribute('data-del');
-  if (!id) return;
-  if (!confirm('Delete this photo?')) return;
-  const res = await fetch('/my/photos/api/delete/' + id, { method: 'POST' });
-  const data = await res.json();
-  if (data.ok) load();
-  else alert(data.error || 'Delete failed.');
-});
-
-document.getElementById('upload-form').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const input = document.getElementById('file-input');
-  const msg = document.getElementById('upload-msg');
-  const btn = document.getElementById('upload-btn');
-  if (!input.files.length) return;
-  const fd = new FormData();
-  for (const f of input.files) fd.append('photos', f);
-  btn.disabled = true;
-  msg.className = 'msg';
-  msg.textContent = 'Uploading...';
-  try {
-    const res = await fetch('/my/photos/api/upload', { method: 'POST', body: fd });
-    const data = await res.json();
-    if (!data.ok) throw new Error(data.error || 'Upload failed.');
-    msg.className = 'msg ok';
-    msg.textContent = data.skipped
-      ? ('Uploaded ' + data.created + ' photo(s); ' + data.skipped + ' skipped (library full at ' + MAX + ').')
-      : ('Uploaded ' + data.created + ' photo(s).');
-    input.value = '';
-    load();
-  } catch (err) {
-    msg.className = 'msg err';
-    msg.textContent = err.message;
-  } finally {
-    btn.disabled = false;
-  }
-});
-
-load();
-</script>
+<div class="count">{{.Count}} / {{.Max}} photos</div>
+{{if .Photos}}
+<div class="grid">
+{{range .Photos}}
+  <div class="cell">
+    <img src="/my/photos/thumb/{{.ID}}" loading="lazy">
+    <form method="post" action="/my/photos/delete/{{.ID}}">
+      <button type="submit">&times;</button>
+    </form>
+  </div>
+{{end}}
+</div>
+{{else}}
+<p class="empty">No photos yet - upload some above.</p>
+{{end}}
 </body>
 </html>`))
