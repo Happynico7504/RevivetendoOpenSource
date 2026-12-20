@@ -44,6 +44,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const userPhotosMaxPerUser = 25
@@ -284,11 +285,13 @@ func myPhotosPage(w http.ResponseWriter, r *http.Request) {
 // myPhotosUpload/myPhotosDelete are classic redirect-after-post handlers,
 // not JSON APIs - see this file's own top doc comment for why.
 func myPhotosUpload(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	pid, ok := mySessionPID(r)
 	if !ok {
 		http.Redirect(w, r, "/my/login", http.StatusFound)
 		return
 	}
+	log.Printf("my-photos: upload start pid=%d contentLength=%d", pid, r.ContentLength)
 	// One photo at a time (see this file's top doc comment) - up to ~6MB,
 	// plenty for a phone camera JPEG, plus multipart overhead.
 	//
@@ -303,26 +306,34 @@ func myPhotosUpload(w http.ResponseWriter, r *http.Request) {
 	limited := http.MaxBytesReader(w, r.Body, 6<<20+1<<19)
 	rawBody, err := io.ReadAll(limited)
 	if err != nil {
+		log.Printf("my-photos: upload pid=%d read body failed after %s: %v", pid, time.Since(start), err)
 		http.Redirect(w, r, "/my/photos?err=Photo+too+large+(max+6MB)+or+connection+dropped.", http.StatusFound)
 		return
 	}
+	log.Printf("my-photos: upload pid=%d body read (%d bytes) in %s", pid, len(rawBody), time.Since(start))
 
-	_, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	contentType := r.Header.Get("Content-Type")
+	_, params, err := mime.ParseMediaType(contentType)
 	if err != nil || params["boundary"] == "" {
+		log.Printf("my-photos: upload pid=%d bad content-type %q: %v", pid, contentType, err)
 		http.Redirect(w, r, "/my/photos?err=Upload+failed.+Try+again.", http.StatusFound)
 		return
 	}
 	mr := multipart.NewReader(bytes.NewReader(rawBody), params["boundary"])
 	var data []byte
+	var seenParts []string
 	for {
 		part, err := mr.NextPart()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
+			log.Printf("my-photos: upload pid=%d multipart parse failed (contentType=%q boundary=%q bodyLen=%d): %v",
+				pid, contentType, params["boundary"], len(rawBody), err)
 			http.Redirect(w, r, "/my/photos?err=Upload+failed.+Try+again.", http.StatusFound)
 			return
 		}
+		seenParts = append(seenParts, part.FormName()+"/"+part.FileName())
 		if part.FormName() != "photo" {
 			part.Close()
 			continue
@@ -330,12 +341,27 @@ func myPhotosUpload(w http.ResponseWriter, r *http.Request) {
 		data, err = io.ReadAll(part)
 		part.Close()
 		if err != nil {
+			log.Printf("my-photos: upload pid=%d read part failed: %v", pid, err)
 			http.Redirect(w, r, "/my/photos?err=Upload+failed.+Try+again.", http.StatusFound)
 			return
 		}
 		break
 	}
 	if len(data) == 0 {
+		// Diagnostic dump for whatever trips this up - raw boundary/header as
+		// sent, which parts (if any) were actually found, and the first/last
+		// bytes of the body so a boundary-framing mismatch is visible without
+		// needing to catch it live again.
+		head := rawBody
+		if len(head) > 200 {
+			head = head[:200]
+		}
+		tail := rawBody
+		if len(tail) > 120 {
+			tail = tail[len(tail)-120:]
+		}
+		log.Printf("my-photos: upload pid=%d no photo part found; contentType=%q boundary=%q bodyLen=%d partsSeen=%v head=%q tail=%q",
+			pid, contentType, params["boundary"], len(rawBody), seenParts, head, tail)
 		http.Redirect(w, r, "/my/photos?err=No+photo+selected.", http.StatusFound)
 		return
 	}
@@ -346,9 +372,11 @@ func myPhotosUpload(w http.ResponseWriter, r *http.Request) {
 		Skipped int   `json:"skipped"`
 	}
 	if err := userPhotosCall("POST", "/upload", map[string]any{"pid": pid, "images": []string{image}}, &result); err != nil {
+		log.Printf("my-photos: upload pid=%d account-proxy call failed after %s: %v", pid, time.Since(start), err)
 		http.Redirect(w, r, "/my/photos?err=Upload+failed.+Try+again.", http.StatusFound)
 		return
 	}
+	log.Printf("my-photos: upload pid=%d done in %s created=%d skipped=%d", pid, time.Since(start), len(result.Created), result.Skipped)
 	if result.Skipped > 0 {
 		http.Redirect(w, r, "/my/photos?err=Library+full+at+"+strconv.Itoa(userPhotosMaxPerUser)+".", http.StatusFound)
 		return

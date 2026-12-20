@@ -7116,7 +7116,17 @@ func startOLVProxy() {
 				resp.Header.Add("Set-Cookie", c)
 			}
 		}
+		log.Printf("3dsphotos: %s %s -> %d (%d bytes)", resp.Request.Method, resp.Request.URL.Path, resp.StatusCode, resp.ContentLength)
 		return nil
+	}
+	// ReverseProxy is otherwise silent about failures - with no logging at
+	// all on this path, a hung/dropped upload left nothing to diagnose it
+	// from. ErrorHandler fires for anything that doesn't even make it to
+	// ModifyResponse (relay-admin unreachable, the request context
+	// cancelled/timed out, etc).
+	userPhotosProxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		log.Printf("3dsphotos: %s %s -> proxy error: %v", r.Method, r.URL.Path, err)
+		w.WriteHeader(http.StatusBadGateway)
 	}
 	// Larimar's Wii U portal (larimar.go), signed by the NN CA like olvCert.
 	larimarCert, err := tls.LoadX509KeyPair(baseCerts+"/larimar-nicochristmann-net.crt", baseCerts+"/larimar-nicochristmann-net.key")
