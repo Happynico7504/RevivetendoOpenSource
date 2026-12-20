@@ -719,6 +719,20 @@ func main() {
 	http.HandleFunc("/online/", publicOnlineHandler)
 	http.HandleFunc("/online/api", apiPublicOnline)
 
+	// My Photos gets its own dedicated port AND its own mux - account-proxy's
+	// OLV dispatch (main.go's userPhotosProxy) reverse-proxies
+	// 3dsphotos.nicoch.net straight here. A separate mux (not
+	// http.DefaultServeMux) keeps every other /my/* page - apps, videos,
+	// oauth-apps, account, the real dashboard itself - off this 3DS-facing
+	// domain entirely; it should only ever show the photo library.
+	go func() {
+		photosMux := http.NewServeMux()
+		registerUserPhotos(photosMux)
+		const photosAddr = "127.0.0.1:7575"
+		log.Printf("relay-admin (my-photos) listening on %s", photosAddr)
+		log.Fatal(http.ListenAndServe(photosAddr, themeMiddleware(photosMux)))
+	}()
+
 	addr := "127.0.0.1:9004"
 	log.Printf("relay-admin listening on %s", addr)
 	log.Fatal(http.ListenAndServe(addr, themeMiddleware(http.DefaultServeMux)))

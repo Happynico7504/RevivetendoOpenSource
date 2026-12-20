@@ -546,6 +546,14 @@ func main() {
 		finished_at          TIMESTAMPTZ
 	)`)
 	db.Exec(`CREATE INDEX IF NOT EXISTS community_app_builds_app_idx ON community_app_builds (app_id, created_at DESC)`)
+	db.Exec(`CREATE TABLE IF NOT EXISTS user_photos (
+		id         BIGSERIAL PRIMARY KEY,
+		pid        BIGINT NOT NULL,
+		key        TEXT NOT NULL DEFAULT '',
+		thumb_key  TEXT NOT NULL DEFAULT '',
+		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	)`)
+	db.Exec(`CREATE INDEX IF NOT EXISTS user_photos_pid_idx ON user_photos (pid)`)
 	db.Exec(`ALTER TABLE nex_accounts ADD COLUMN IF NOT EXISTS friends_nex_password TEXT`)
 	db.Exec(`CREATE TABLE IF NOT EXISTS pretendo_friends (
 		owner_pid      BIGINT      NOT NULL,
@@ -645,6 +653,7 @@ func main() {
 		mux.HandleFunc("/internal/swapdoodle-note-detail/", handleInternalSwapdoodleNoteDetail)
 		mux.HandleFunc("/internal/swapdoodle-thumbnail/", handleInternalSwapdoodleThumbnail)
 		mux.HandleFunc("/internal/community-apps/", handleInternalCommunityApps)
+		mux.HandleFunc("/internal/photos/", handleInternalUserPhotos)
 		log.Printf("account proxy internal listener on 127.0.0.1:9191")
 		if err := http.ListenAndServe("127.0.0.1:9191", mux); err != nil {
 			log.Fatalf("internal listener: %v", err)
@@ -7080,6 +7089,35 @@ func startOLVProxy() {
 	// SNI dispatch for every spoofed host), and just reverse-proxies the
 	// decrypted HTTP request on.
 	wiiStreetUProxy := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: "127.0.0.1:9192"})
+	// My Photos (relay-admin/user_photos_page.go) - relay-admin's own plain
+	// HTTP listener on 7575. TLS has to terminate here, not at relay-admin
+	// itself: this process's OLV TLS listener is already tuned for the
+	// 3DS's old/quirky TLS stack (TLS 1.0+, the handshake stagger, etc -
+	// see startOLVProxy's own doc comments), which a bare Go TLS listener
+	// in relay-admin would not be.
+	userPhotosProxy := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: "127.0.0.1:7575"})
+	// relay-admin's own login/logout/dashboard redirects, and its session
+	// cookie's own Path, are hardcoded to "/rvt/..." (correct behind
+	// revivetendo-dashboard's nginx, which strips that prefix on the way
+	// in) - there's no such prefix-stripping proxy in front of this
+	// domain, so undo it the other way, on the way out, rather than touch
+	// every one of those call sites (and the cookie Path matters even more
+	// than the redirects: left as "/rvt/", the browser would never send
+	// the session cookie back on this domain's own, unprefixed paths).
+	userPhotosProxy.ModifyResponse = func(resp *http.Response) error {
+		if loc := resp.Header.Get("Location"); strings.HasPrefix(loc, "/rvt/") {
+			resp.Header.Set("Location", strings.TrimPrefix(loc, "/rvt"))
+		}
+		cookies := resp.Header.Values("Set-Cookie")
+		if len(cookies) > 0 {
+			resp.Header.Del("Set-Cookie")
+			for _, c := range cookies {
+				c = strings.ReplaceAll(c, "Path=/rvt/", "Path=/")
+				resp.Header.Add("Set-Cookie", c)
+			}
+		}
+		return nil
+	}
 	// Larimar's Wii U portal (larimar.go), signed by the NN CA like olvCert.
 	larimarCert, err := tls.LoadX509KeyPair(baseCerts+"/larimar-nicochristmann-net.crt", baseCerts+"/larimar-nicochristmann-net.key")
 	if err != nil {
@@ -7355,6 +7393,13 @@ func startOLVProxy() {
 			handleNpdlCDN(w, r)
 		case "whx.cdn.nintendo.net", "maps.googleapis.com", "cbk2.google.com":
 			wiiStreetUProxy.ServeHTTP(w, r)
+		case "olv-3dsphotos.nicochristmann.net":
+			// The real thing - served directly.
+			userPhotosProxy.ServeHTTP(w, r)
+		case "3dsphotos.nicoch.net":
+			// Publicly advertised name (short, easy to type on the 3DS
+			// keyboard) - just a redirect to the real domain above.
+			http.Redirect(w, r, "https://olv-3dsphotos.nicochristmann.net"+r.URL.RequestURI(), http.StatusFound)
 		case "conntest.nicochristmann.net", "conntest.nicoch.net":
 			handleConnTest(w, r)
 		case "nasc.nicochristmann.net":
