@@ -11,10 +11,12 @@ import (
 	"encoding/json"
 	"github.com/PretendoNetwork/friends-nex/database"
 	"github.com/PretendoNetwork/friends-nex/globals"
+	friends_wiiu_types "github.com/PretendoNetwork/nex-protocols-go/v2/friends-wiiu/types"
 	pb "github.com/PretendoNetwork/grpc-go/friends"
 	nex "github.com/PretendoNetwork/nex-go/v2"
 	"github.com/PretendoNetwork/nex-go/v2/constants"
 	nintendo_notifications "github.com/PretendoNetwork/nex-protocols-go/v2/nintendo-notifications"
+	nintendo_notifications_constants "github.com/PretendoNetwork/nex-protocols-go/v2/nintendo-notifications/constants"
 	nintendo_notifications_types "github.com/PretendoNetwork/nex-protocols-go/v2/nintendo-notifications/types"
 	"github.com/golang/protobuf/ptypes/empty"
 	"google.golang.org/grpc"
@@ -91,8 +93,18 @@ func (s *friendsServer) SendUserNotificationWiiU(ctx context.Context, req *pb.Se
 	globals.SecureServer.Send(prudpPacket)
 	fmt.Printf("[FRIENDS-GRPC] SendUserNotificationWiiU: delivered to PID=%d\n", targetPID)
 
-	// For ring notifications (type=0, WiiU Chat), also send a Discord DM via the bot.
-	if eventObject.Type == 0 {
+	// For ring notifications, also send a Discord DM via the bot. Wii U Chat's
+	// SendFriendsNotification (wiiu-chat-secure) doesn't have its own
+	// notification type - it piggybacks on the ordinary
+	// FriendStartedTitleWiiU (type=24) presence-update event every title
+	// launch already sends, distinguishing an actual ring by setting the
+	// presence's Unknown2 to 0x65 (see that function's "if ringing" branch).
+	// This previously checked Type == 0, which is NotificationType's zero
+	// value, not a real type any sender ever uses - type=24 presence updates
+	// (confirmed constantly logged above, never type=0) always skipped this
+	// whole block, so the Discord ring DM silently never fired.
+	presence, isPresence := eventObject.DataHolder.Object.(*friends_wiiu_types.NintendoPresenceV2)
+	if eventObject.Type == nintendo_notifications_constants.NotificationTypeFriendStartedTitleWiiU && isPresence && uint32(presence.Unknown2) == 0x65 {
 		go func() {
 			body, _ := json.Marshal(map[string]any{
 				"target_pid": targetPID,
