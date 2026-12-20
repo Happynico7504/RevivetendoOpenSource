@@ -5014,10 +5014,21 @@ func wiiUChatCallerName(pid int64) string {
 }
 
 // missedCallsSysMsgIDBase keeps this synthetic row's id (and so
-// encodeWiiUSysMsgFile's DataId, 1000000+id) in a range that can never
+// encodeWiiUSysMsgFile's DataId, 1000000+id, and <MessageId> itself, which
+// embeds m.id raw - see buildWiiUMessageXML) in a range that can never
 // collide with wiiu_system_messages' own small SERIAL ids, while staying
-// comfortably under the uint32/8-hex-digit Filename ceiling.
-const missedCallsSysMsgIDBase = 2_000_000_000
+// well under not just the uint32/8-hex-digit Filename ceiling but INT32_MAX
+// (2,147,483,647) too. The id used to be based at 2,000,000,000 with a
+// 0-999,999,999 hash offset on top, landing above INT32_MAX (and so
+// negative once DataId/MessageId are read back as signed 32-bit, which
+// nn::boss/the Notifications app apparently does) for roughly half of all
+// possible hashes - plausibly why a missed-call notice specifically (never
+// the broadcast admin messages, whose ids are tiny SERIALs) could freeze the
+// Notifications app on open. 100,000,000 + a 0-999,999,999 offset tops out
+// at 1,099,999,999, and dataID (+1,000,000 on top of that) at
+// 1,100,999,999 - comfortably positive in signed 32-bit, still nowhere near
+// any real SERIAL id.
+const missedCallsSysMsgIDBase = 100_000_000
 
 // missedCallsSysMsgRow builds a synthetic, per-player wiiuSysMsgRow
 // summarizing calls to pid missed via Wii U Chat, or false if there are
